@@ -81,11 +81,14 @@ def test_a_scene_change_repaints_the_centre_panel(client: TestClient) -> None:
     script = client.get("/static/dashboard/dashboard.js").text
     handler = script.split("addEventListener('scene_changed'", 1)[1].split("});", 1)[0]
     assert "renderScene(d.scene)" in handler
-    assert "refreshSphere()" in handler
+    assert "refreshSphere(d.transition_s)" in handler
+    # The fade is set by refreshSphere, right before the scene's sphere is painted.
+    assert "setFade(" not in handler
     # ...and that refresh repaints the sphere and the scene panel from the same
     # /health answer, whose scene block is {scene: name, sphere: {...}}.
-    refresh = script.split("async function refreshSphere()", 1)[1].split("\n}", 1)[0]
+    refresh = script.split("async function refreshSphere(fadeS)", 1)[1].split("\n}", 1)[0]
     assert "paintSphere(health.scene.sphere)" in refresh
+    assert refresh.index("setFade(fadeS)") < refresh.index("paintSphere(health.scene.sphere)")
     assert "renderScene(health.scene.scene)" in refresh
 
 

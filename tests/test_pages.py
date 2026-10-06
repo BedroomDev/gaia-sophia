@@ -69,6 +69,22 @@ def test_shared_modules_export_the_agreed_api(client: TestClient) -> None:
     assert "export function createSphere" in sphere
     for name in ("paint", "setFade", "pulse", "setBpm", "setSessionState"):
         assert name in sphere
+    assert "return { paint, setFade, pulse, setBpm, setSessionState, el };" in sphere
+
+
+def test_sphere_checks_colours_and_reads_styles_only_while_fading(client: TestClient) -> None:
+    sphere = client.get("/static/shared/sphere.js").text
+    assert "CSS.supports('color'" in sphere
+    breathe = sphere.split("function breathe(now)", 1)[1]
+    assert "now <= fadeUntil || settle" in breathe
+    assert breathe.index("now <= fadeUntil || settle") < breathe.index("getComputedStyle")
+    # A scene's sphere page sets the fade right before painting, like the dashboard.
+    page = client.get("/static/sphere/sphere-page.js").text
+    handler = page.split("feed.on('scene_changed'", 1)[1].split("});", 1)[0]
+    assert "setFade(" not in handler
+    assert "refreshSphere(d.transition_s)" in handler
+    refresh = page.split("async function refreshSphere(", 1)[1].split("\n}", 1)[0]
+    assert refresh.index("sphere.setFade(fadeS)") < refresh.index("paint(health.scene.sphere)")
 
 
 def test_dashboard_uses_the_shared_modules(client: TestClient) -> None:

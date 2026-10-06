@@ -6,8 +6,17 @@ from disk are dropped from the store.  Exposed as the ``gaia-ingest`` CLI.
 
 Scale and safety:
 
-* The digest covers :data:`INDEX_VERSION`, so changing how chunks are built or
-  embedded re-indexes everything on the next run, once.
+* The digest is salted with :data:`INDEX_VERSION`, the chunk settings, the
+  embedder (name and ``max_seq_length``) and the folder ``_meta.yaml``
+  defaults, so changing how chunks are built or embedded re-indexes the
+  affected documents on the next run, once — no ``--reset`` needed.
+* An embedder whose vectors have a different dimension than the index is
+  refused (:class:`DimensionMismatch`) before anything is touched; a full
+  ``--reset`` recreates the collection for the new dimension instead.
+* Documents that yield no chunks (stubs) are remembered as such in the
+  manifest (digest + :data:`EMPTY_MARK`) and skipped while unchanged.
+* Only one ingest runs at a time: ``ingest.lock`` next to the manifest is held
+  with ``flock`` for the whole run (:class:`IngestBusy` otherwise).
 * The manifest is written atomically after every file and a document's entry
   is dropped *before* it is re-indexed, so an interrupted run simply resumes:
   nothing half-indexed is ever mistaken for done, and since a source is always
@@ -21,12 +30,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
 import logging
 import os
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -36,17 +47,37 @@ from pydantic import BaseModel
 
 from gaia.config import Settings, get_settings
 from gaia.rag import build_from_settings
-from gaia.rag.chunker import Chunk, chunk_text, parse_front_matter
+from gaia.rag.chunker import Chunk, chunk_text, parse_front_matter, with_defaults
 from gaia.rag.embedder import Embedder
-from gaia.rag.schema import KIND_CONVERSATION, normalise_meta
+from gaia.rag.schema import (
+    KIND_CONVERSATION,
+    MISC_EVENT,
+    SESSIONS_DIR,
+    folder_defaults,
+    normalise_meta,
+)
 from gaia.rag.store import CONVERSATIONS_COLLECTION, ChromaStore
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - not on POSIX
+    fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
 SUFFIXES = {".md", ".txt"}
 MANIFEST_NAME = "ingest_manifest.json"
 #: Part of every file digest; bump it to re-index everything once.
-INDEX_VERSION = "2"
+INDEX_VERSION = "3"
+#: Appended to a manifest digest when the document produced no chunks.
+EMPTY_MARK = "#0"
+#: Lock file (next to the manifest) held while an ingest runs.
+LOCK_NAME = "ingest.lock"
+#: How often a waiting ingest retries the lock, in seconds.
+LOCK_POLL_S = 0.25
+#: How long the ``gaia-ingest`` CLI waits for a running ingest, in seconds.
+CLI_LOCK_WAIT_S = 30.0
+_PROBE_TEXT = "dimension probe"
 #: Top-level files that describe the knowledge rather than being knowledge.
 SKIP_FILES = {"README.md", "CURRENT.md", "INDEX.md"}
 #: Folders (anywhere below the knowledge dir) that are never indexed.
@@ -54,6 +85,14 @@ SKIP_DIRS = {"raw", "inbox", "eval"}
 
 #: ``progress(i, n, source, chunks)`` — file ``i`` of ``n`` was just indexed.
 Progress = Callable[[int, int, str, int], None]
+
+
+class IngestBusy(RuntimeError):
+    """Another ingest holds the lock."""
+
+
+class DimensionMismatch(RuntimeError):
+    """The embedder's vectors do not fit the existing index."""
 
 
 class IngestReport(BaseModel):
@@ -72,9 +111,11 @@ def manifest_path_for(settings: Settings) -> Path:
     return settings.chroma_dir.parent / MANIFEST_NAME
 
 
-def file_digest(raw: bytes) -> str:
-    """Digest of a document's bytes, salted with :data:`INDEX_VERSION`."""
-    return hashlib.sha256(INDEX_VERSION.encode() + raw).hexdigest()
+def file_digest(raw: bytes, salt: str | None = None) -> str:
+    """Digest of a document's bytes, salted with ``salt`` (default :data:`INDEX_VERSION`)."""
+    if salt is None:
+        salt = INDEX_VERSION
+    return hashlib.sha256(salt.encode() + raw).hexdigest()
 
 
 class Ingestor:
@@ -92,6 +133,7 @@ class Ingestor:
         overlap_words: int = 60,
         batch_size: int = 64,
         progress: Progress | None = None,
+        lock_wait_s: float = 0.0,
     ) -> None:
         self.store = store
         self.conversation_store = conversation_store
@@ -102,6 +144,33 @@ class Ingestor:
         self.overlap_words = overlap_words
         self.batch_size = max(1, int(batch_size))
         self.progress = progress
+        self.lock_wait_s = max(0.0, float(lock_wait_s))
+
+    @property
+    def salt(self) -> str:
+        """Everything besides a file's bytes that decides how it is indexed."""
+        seq = getattr(self.embedder, "max_seq_length", 0) or 0
+        return f"{INDEX_VERSION}|{self.max_words}|{self.overlap_words}|{self.embedder.name}|{seq}"
+
+    def _defaults(self, relative: str) -> dict[str, Any]:
+        """Folder ``_meta.yaml`` defaults for a ``sessions/…`` document (else ``{}``)."""
+        parts = relative.split("/")
+        if len(parts) < 2 or parts[0] != SESSIONS_DIR:
+            return {}
+        merged = folder_defaults(self.knowledge_dir / relative, self.knowledge_dir / SESSIONS_DIR)
+        defaults: dict[str, Any] = {}
+        for key, value in merged.items():
+            if key == "title" or value is None or value == "" or value == [] or value == {}:
+                continue
+            if key == "event" and str(value) == MISC_EVENT:
+                continue  # the drop box for event-less sessions is not an event
+            defaults[key] = value
+        return defaults
+
+    def digest(self, raw: bytes, relative: str) -> str:
+        """Manifest digest of ``raw`` at ``relative``, salted with :attr:`salt` and defaults."""
+        defaults = json.dumps(self._defaults(relative), sort_keys=True, default=str)
+        return file_digest(raw, self.salt + "|" + defaults)
 
     @property
     def _stores(self) -> list[ChromaStore]:
@@ -166,7 +235,97 @@ class Ingestor:
         ``only`` restricts the run (including ``reset`` and stale removal) to
         sources starting with that prefix; ``limit`` caps how many documents
         are (re-)indexed in this run — the rest follow on the next one.
+
+        Raises :class:`IngestBusy` when another ingest holds the lock longer
+        than ``lock_wait_s``, and :class:`DimensionMismatch` when the embedder
+        does not fit the existing index (nothing is changed then).
         """
+        lock = await self._acquire_lock()
+        try:
+            return await self._ingest(reset=reset, only=only, limit=limit)
+        finally:
+            self._release_lock(lock)
+
+    # ------------------------------------------------------------------ lock
+
+    @property
+    def lock_path(self) -> Path:
+        """The lock file next to the manifest."""
+        return self.manifest_path.parent / LOCK_NAME
+
+    async def _acquire_lock(self) -> int | None:
+        """Take the ingest lock (waiting up to ``lock_wait_s``); ``None`` without ``fcntl``."""
+        if fcntl is None:  # pragma: no cover - not on POSIX
+            return None
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            deadline = time.monotonic() + self.lock_wait_s
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        holder = _read_pid(self.lock_path)
+                        raise IngestBusy(
+                            f"another ingest is running (pid {holder or 'unknown'}, "
+                            f"lock {self.lock_path}) — try again when it has finished"
+                        ) from None
+                    await asyncio.sleep(LOCK_POLL_S)
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, f"{os.getpid()}\n".encode())
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    @staticmethod
+    def _release_lock(fd: int | None) -> None:
+        """Release the lock taken by :meth:`_acquire_lock`; the file stays."""
+        if fd is None or fcntl is None:
+            return
+        try:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    # ------------------------------------------------------------- dimension
+
+    async def _probe_dimension(self) -> int:
+        vectors = await self.embedder.embed([_PROBE_TEXT])
+        return len(vectors[0])
+
+    def _mismatch(self, store: ChromaStore, have: int, probe: int, hint: str) -> str:
+        return (
+            f"embedder {self.embedder.name} produces {probe}-dimensional vectors, but the "
+            f"index {store.collection_name} in {store.persist_dir} holds {have}-dimensional "
+            f"ones — {hint}"
+        )
+
+    async def _check_dimension(self) -> None:
+        """Raise :class:`DimensionMismatch` if the embedder does not fit a non-empty store."""
+        dims = [(store, store.dimension()) for store in self._stores]
+        known = [(store, dim) for store, dim in dims if dim is not None]
+        if not known:
+            return
+        probe = await self._probe_dimension()
+        for store, dim in known:
+            if dim != probe:
+                raise DimensionMismatch(
+                    self._mismatch(
+                        store,
+                        dim,
+                        probe,
+                        "run `gaia-ingest ingest --reset` (then restart the server)",
+                    )
+                )
+
+    # ---------------------------------------------------------------- ingest
+
+    async def _ingest(self, reset: bool, only: str | None, limit: int | None) -> IngestReport:
         report = IngestReport()
         prefix = (only or "").strip().removeprefix("./")
 
@@ -174,14 +333,39 @@ class Ingestor:
             return not prefix or source.startswith(prefix)
 
         manifest = self.load_manifest()
+        checked = False
         if reset:
+            # Read the old dimensions before anything is deleted.
+            old = [(store, store.dimension()) for store in self._stores]
+            mismatched: list[ChromaStore] = []
+            if any(dim is not None for _, dim in old):
+                probe = await self._probe_dimension()
+                for store, dim in old:
+                    if dim is None or dim == probe:
+                        continue
+                    if prefix:
+                        raise DimensionMismatch(
+                            self._mismatch(
+                                store,
+                                dim,
+                                probe,
+                                "a partial reset cannot change it; run "
+                                "`gaia-ingest ingest --reset` without --only "
+                                "(then restart the server)",
+                            )
+                        )
+                    mismatched.append(store)
             for store in self._stores:
                 for source in store.sources():
                     if in_scope(source):
                         store.delete_by_source(source)
+            for store in mismatched:
+                store.recreate()
+                logger.info("reset: recreated %s for the new dimension", store.collection_name)
             manifest = {key: value for key, value in manifest.items() if not in_scope(key)}
             self.save_manifest(manifest)
             logger.info("reset: cleared %s", prefix or self.store.persist_dir)
+            checked = True
 
         main_sources = self.store.sources()
         conv_sources = (
@@ -201,12 +385,16 @@ class Ingestor:
             except OSError:
                 logger.exception("cannot read %s — skipping", path)
                 continue
-            digest = file_digest(raw)
+            digest = self.digest(raw, relative)
             text = raw.decode("utf-8", errors="replace")
             migrating = False
-            if manifest.get(relative) == digest:
-                in_main = relative in main_sources
-                in_conv = relative in conv_sources
+            entry = manifest.get(relative)
+            in_main = relative in main_sources
+            in_conv = relative in conv_sources
+            if entry == digest + EMPTY_MARK and not in_main and not in_conv:
+                report.skipped += 1  # an unchanged stub: nothing to index
+                continue
+            if entry == digest:
                 if in_conv and not in_main:
                     report.skipped += 1
                     continue
@@ -215,6 +403,12 @@ class Ingestor:
                         report.skipped += 1
                         continue
                     migrating = True  # an old index kept this conversation with the knowledge
+                elif in_main and in_conv:
+                    migrating = True  # left in both collections; settle it in one
+            if not checked:
+                # Before the manifest or a store is touched for the first document.
+                await self._check_dimension()
+                checked = True
             is_new = relative not in manifest
             if not is_new:
                 # Forget the old digest first: an interrupted re-index must not look done.
@@ -223,7 +417,7 @@ class Ingestor:
             count = await self._index(relative, text)
             indexed += 1
             report.chunks += count
-            manifest[relative] = digest
+            manifest[relative] = digest if count else digest + EMPTY_MARK
             self.save_manifest(manifest)
             if migrating:
                 report.migrated += 1
@@ -255,7 +449,8 @@ class Ingestor:
         if self.conversation_store is None:
             return False
         front, _ = parse_front_matter(text)
-        return normalise_meta(front, source).get("kind") == KIND_CONVERSATION
+        merged = with_defaults(front, self._defaults(source))
+        return normalise_meta(merged, source).get("kind") == KIND_CONVERSATION
 
     def _target(self, chunks: list[Chunk]) -> ChromaStore:
         if (
@@ -271,7 +466,11 @@ class Ingestor:
         for store in self._stores:
             store.delete_by_source(source)
         chunks = chunk_text(
-            text, source=source, max_words=self.max_words, overlap_words=self.overlap_words
+            text,
+            source=source,
+            max_words=self.max_words,
+            overlap_words=self.overlap_words,
+            defaults=self._defaults(source),
         )
         if not chunks:
             logger.warning("no chunks produced for %s", source)
@@ -317,6 +516,7 @@ class Ingestor:
             "files": len(files),
             "manifest_entries": len(manifest),
             "index_version": INDEX_VERSION,
+            "index_salt": self.salt,
             "chunks": self.store.count(),
             "conversation_chunks": (
                 self.conversation_store.count() if self.conversation_store is not None else 0
@@ -341,7 +541,17 @@ def _conversation_store_for(store: Any) -> ChromaStore | None:
     return sibling(CONVERSATIONS_COLLECTION)
 
 
-def build_ingestor(settings: Settings, progress: Progress | None = None) -> Ingestor:
+def _read_pid(path: Path) -> str:
+    """The PID written into the lock file, or ``""``."""
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def build_ingestor(
+    settings: Settings, progress: Progress | None = None, lock_wait_s: float = 0.0
+) -> Ingestor:
     """Build an :class:`Ingestor` from ``settings``."""
     store, embedder, _ = build_from_settings(settings)
     return Ingestor(
@@ -354,6 +564,7 @@ def build_ingestor(settings: Settings, progress: Progress | None = None) -> Inge
         overlap_words=settings.chunk_overlap_words,
         batch_size=settings.embed_batch_size,
         progress=progress,
+        lock_wait_s=lock_wait_s,
     )
 
 
@@ -364,7 +575,8 @@ async def incremental_ingest(
 
     Called after a conversation is written to the knowledge directory — from the
     ElevenLabs webhook and from the text REPL.  Conversations land in their own
-    collection, apart from the knowledge Gaia remembers from.
+    collection, apart from the knowledge Gaia remembers from.  While another
+    ingest holds the lock the run is skipped; the next one catches up.
     """
     try:
         ingestor = Ingestor(
@@ -378,6 +590,9 @@ async def incremental_ingest(
             batch_size=settings.embed_batch_size,
         )
         report = await ingestor.ingest()
+    except IngestBusy as exc:
+        logger.info("incremental ingest skipped, next run catches up: %s", exc)
+        return None
     except Exception:
         logger.exception("incremental ingest failed")
         return None
@@ -449,8 +664,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(ingestor.status(sources=args.sources), indent=2))
         return 0
 
-    ingestor = build_ingestor(settings, progress=_print_progress)
-    report = asyncio.run(ingestor.ingest(reset=args.reset, only=args.only, limit=args.limit))
+    ingestor = build_ingestor(settings, progress=_print_progress, lock_wait_s=CLI_LOCK_WAIT_S)
+    try:
+        report = asyncio.run(ingestor.ingest(reset=args.reset, only=args.only, limit=args.limit))
+    except (IngestBusy, DimensionMismatch) as exc:
+        print(f"gaia-ingest: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(report.model_dump(), indent=2))
     if args.overview:
         _build_overview(settings)

@@ -3,16 +3,22 @@
 Three layers, each cheap to rebuild:
 
 1. **Session digests** — one :class:`SessionDigest` per knowledge document,
-   taken from its ``## Summary`` / ``## Themes`` / ``## People and places``
-   sections (or distilled once, if it has none).  Cached in
-   ``data/overview/sessions.json`` keyed by source and content hash, so only
-   changed files are read again.
-2. **Index** — a deterministic count of events, people and themes, written to
-   ``knowledge/INDEX.md``.
+   taken from its ``## Summary`` / ``## Themes`` / ``## People`` /
+   ``## Places`` sections (older files: ``## People and places``, read as
+   people).  The overview never distils: without a summary the first words
+   stand in, and the run reports how many (``gaia-prep --distill-missing``
+   or ``gaia-overview build --distill-missing`` fills them in the file).
+   Cached in ``data/overview/sessions.json`` keyed by source and a hash of
+   content plus folder defaults, so only changed files are read again.
+2. **Index** — a deterministic count of events, speakers, people named,
+   places and themes, written to ``knowledge/INDEX.md``.  Speakers (from
+   front matter / ``_meta.yaml``) spoke; people from ``## People`` were only
+   named and are never presented as present.
 3. **CURRENT.md** — the whole in first person, at most ``overview_max_words``
    words.  With an OpenRouter key it is written hierarchically by the LLM (one
-   paragraph per event, cached in ``data/overview/events.json``, then the
-   whole); without one, or if that fails, a deterministic text is rendered.
+   paragraph per event, cached in ``data/overview/events.json`` as soon as
+   it is paid for, then the whole); without one, or if that fails, a
+   deterministic text is rendered.
 
 Visitor conversations never enter the overview: they are skipped by kind and
 by path.  The brain appends ``CURRENT.md`` to its system prompt.
@@ -40,6 +46,7 @@ from gaia.rag.chunker import parse_front_matter
 from gaia.rag.schema import (
     CONVERSATIONS_DIR,
     KIND_CONVERSATION,
+    MISC_EVENT,
     SESSIONS_DIR,
     folder_defaults,
     normalise_meta,
@@ -60,12 +67,14 @@ SKIP_DIRS = {"raw", "inbox", "eval", CONVERSATIONS_DIR}
 SKIP_FILES = {"README.md", CURRENT_FILE, INDEX_FILE}
 
 #: Bump to invalidate the digest cache when digesting changes.
-DIGEST_VERSION = "1"
+DIGEST_VERSION = "2"
 #: Bump to invalidate the per-event paragraph cache when the prompt changes.
-EVENT_PROMPT_VERSION = "2"
+EVENT_PROMPT_VERSION = "4"
 
 FALLBACK_SUMMARY_WORDS = 60
 EVENT_BATCH = 30
+#: More batches of older event-less sessions than this → one deterministic line.
+EARLIER_LLM_BATCHES = 3
 #: Label for documents that carry no event.
 NO_EVENT = ""
 
@@ -79,6 +88,12 @@ _TIMESTAMP = re.compile(r"^\s*\[\d{1,2}(?::\d{1,2}){1,2}(?:[.,]\d+)?\]\s*")
 _BULLET = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
 _SPLIT_LIST = re.compile(r"[,;]")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+#: A summary sentence that talks about the document, not the gathering.
+_META_GIST = re.compile(
+    r"^\W*(?:this transcript|the transcript|this conversation|this recording|this interview|"
+    r"this session|this document|the recording)\b",
+    re.IGNORECASE,
+)
 
 #: Words the persona must never use about its own memory (QA guard on LLM text).
 _FORBIDDEN = re.compile(
@@ -103,6 +118,7 @@ class SessionDigest(BaseModel):
     summary: str = ""
     themes: list[str] = Field(default_factory=list)
     people: list[str] = Field(default_factory=list)
+    places: list[str] = Field(default_factory=list)
     words: int = 0
     sha: str = ""
 
@@ -113,7 +129,10 @@ class OverviewReport(BaseModel):
     sessions: int = 0
     reused: int = 0
     digested: int = 0
+    #: Files distilled by ``--distill-missing`` in this run.
     distilled: int = 0
+    #: Digests whose summary is only a stand-in (no ``## Summary`` in the file).
+    without_summary: int = 0
     skipped_conversations: int = 0
     failed: list[str] = Field(default_factory=list)
     used_llm: bool = False
@@ -122,15 +141,34 @@ class OverviewReport(BaseModel):
     index_path: str = ""
 
 
-#: ``llm(text, title) -> distillation markdown | None`` — usually ``distill_long``.
-Distiller = Callable[[str, str], str | None]
-
-
 # ------------------------------------------------------------------- digests
 
 
-def _sha(raw: bytes) -> str:
-    return hashlib.sha256(DIGEST_VERSION.encode() + raw).hexdigest()
+def _effective_defaults(path: str | Path, knowledge_dir: str | Path) -> dict[str, str]:
+    """``event``/``location`` the folder (and its ``_meta.yaml``) gives ``path``.
+
+    Only for documents below ``sessions/``; empty values are dropped and the
+    ``misc`` folder (event-less sessions) is no event.
+    """
+    path = Path(path)
+    sessions_root = Path(knowledge_dir) / SESSIONS_DIR
+    if sessions_root not in path.parents:
+        return {}
+    found = folder_defaults(path, sessions_root)
+    defaults: dict[str, str] = {}
+    for key in ("event", "location"):
+        value = str(found.get(key) or "").strip()
+        if value:
+            defaults[key] = value
+    if defaults.get("event") == MISC_EVENT:
+        del defaults["event"]
+    return defaults
+
+
+def _sha(raw: bytes, defaults: Mapping[str, str] | None = None) -> str:
+    """Hash of the file plus the folder defaults it is read with."""
+    salt = json.dumps(dict(defaults or {}), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(DIGEST_VERSION.encode() + salt.encode() + raw).hexdigest()
 
 
 def _sections(body: str) -> tuple[str, dict[str, list[str]]]:
@@ -190,25 +228,20 @@ def _first_words(words: list[str], n: int) -> str:
     return f"{text} …" if len(words) > n else text
 
 
-def digest_session(
-    path: str | Path,
-    knowledge_dir: str | Path,
-    llm: Distiller | None = None,
-) -> SessionDigest:
+def digest_session(path: str | Path, knowledge_dir: str | Path) -> SessionDigest:
     """Digest one knowledge document.
 
-    Summary, themes and people come from the ``## Summary``, ``## Themes`` and
-    ``## People and places`` sections.  Without a summary the document is
-    distilled with ``llm`` when given, otherwise its first 60 words stand in.
+    Summary, themes, people and places come from the ``## Summary``,
+    ``## Themes``, ``## People`` and ``## Places`` sections; an older
+    ``## People and places`` counts as people when ``## People`` is missing.
+    Without a summary its first 60 words stand in — nothing is distilled here.
     Missing metadata simply stays empty; the event falls back to the folder
-    below ``sessions/`` (and its ``_meta.yaml``).
+    below ``sessions/`` (and its ``_meta.yaml``), never to ``misc``.
     """
-    return _digest(path, knowledge_dir, llm)[0]
+    return _digest(path, knowledge_dir)[0]
 
 
-def _digest(
-    path: str | Path, knowledge_dir: str | Path, llm: Distiller | None
-) -> tuple[SessionDigest, bool]:
+def _digest(path: str | Path, knowledge_dir: str | Path) -> tuple[SessionDigest, bool]:
     """:func:`digest_session` plus whether the summary is only a stand-in."""
     path = Path(path)
     knowledge_dir = Path(knowledge_dir)
@@ -218,12 +251,10 @@ def _digest(
     front, body = parse_front_matter(text)
     meta = normalise_meta(front, source)
 
-    sessions_root = knowledge_dir / SESSIONS_DIR
-    if sessions_root in path.parents:
-        defaults = folder_defaults(path, sessions_root)
-        for key in ("event", "location"):
-            if not str(meta.get(key) or "").strip() and defaults.get(key):
-                meta[key] = str(defaults[key])
+    defaults = _effective_defaults(path, knowledge_dir)
+    for key, value in defaults.items():
+        if not str(meta.get(key) or "").strip():
+            meta[key] = value
 
     h1, sections = _sections(body)
     title = str(meta.get("title") or "").strip() or h1 or path.stem
@@ -232,14 +263,11 @@ def _digest(
 
     summary = _joined(sections.get("summary", []))
     themes = _split_items(sections.get("themes", []))
-    people = _split_items(sections.get("people and places", []))
-    if not summary and llm is not None and words:
-        distilled = llm("\n".join(transcript_lines).strip(), title)
-        if distilled:
-            _, extra = _sections(distilled)
-            summary = _joined(extra.get("summary", []))
-            themes = themes or _split_items(extra.get("themes", []))
-            people = people or _split_items(extra.get("people and places", []))
+    if "people" in sections:
+        people = _split_items(sections["people"])
+    else:
+        people = _split_items(sections.get("people and places", []))
+    places = _split_items(sections.get("places", []))
     stand_in = not summary
     if stand_in:
         summary = _first_words(words, FALLBACK_SUMMARY_WORDS)
@@ -255,8 +283,9 @@ def _digest(
         summary=summary,
         themes=themes,
         people=people,
+        places=places,
         words=len(words),
-        sha=_sha(raw),
+        sha=_sha(raw, defaults),
     )
     return digest, stand_in
 
@@ -278,7 +307,8 @@ def _count(values: Iterable[Iterable[str]]) -> dict[str, int]:
 
 
 def build_index(digests: Iterable[SessionDigest]) -> dict[str, Any]:
-    """Deterministic index: events (date span, places, count), people, themes."""
+    """Deterministic index: events (date span, places, count), speakers, people named,
+    places, themes.  Speakers and named people are counted apart."""
     digests = list(digests)
     events: dict[str, dict[str, Any]] = {}
     for d in digests:
@@ -301,7 +331,9 @@ def build_index(digests: Iterable[SessionDigest]) -> dict[str, Any]:
         "sessions": len(digests),
         "words": sum(d.words for d in digests),
         "events": ordered,
-        "people": _count([*d.speakers, *d.people] for d in digests),
+        "speakers": _count(d.speakers for d in digests),
+        "people": _count(d.people for d in digests),
+        "places": _count(d.places for d in digests),
         "themes": _count(d.themes for d in digests),
     }
 
@@ -313,7 +345,7 @@ def _span(first: str, last: str) -> str:
 
 
 def render_index_md(index: Mapping[str, Any]) -> str:
-    """``knowledge/INDEX.md``: events, people and themes as tables."""
+    """``knowledge/INDEX.md``: events, speakers and places (if any), people named, themes."""
     lines = [
         "# Index",
         "",
@@ -330,8 +362,17 @@ def render_index_md(index: Mapping[str, Any]) -> str:
         lines.append(
             f"| {name} | {_span(e['first'], e['last'])} | {e['location']} | {e['count']} |"
         )
-    for heading, column, key in (("People", "Person", "people"), ("Themes", "Theme", "themes")):
-        lines += ["", f"## {heading}", "", f"| {column} | Sessions |", "| --- | --- |"]
+    notes = {"people": ["Named in the sessions; not necessarily present.", ""]}
+    for heading, column, key in (
+        ("Speakers", "Speaker", "speakers"),
+        ("People named", "Person", "people"),
+        ("Places", "Place", "places"),
+        ("Themes", "Theme", "themes"),
+    ):
+        if key in ("speakers", "places") and not index.get(key):
+            continue
+        lines += ["", f"## {heading}", "", *notes.get(key, [])]
+        lines += [f"| {column} | Sessions |", "| --- | --- |"]
         for name, n in index.get(key, {}).items():
             lines.append(f"| {name} | {n} |")
     return "\n".join(lines).rstrip() + "\n"
@@ -351,6 +392,12 @@ def _place(*parts: str) -> str:
 def _first_sentence(text: str, max_words: int = 30) -> str:
     sentence = _SENTENCE_END.split(text.strip(), maxsplit=1)[0] if text.strip() else ""
     return _first_words(sentence.split(), max_words)
+
+
+def _gist(summary: str) -> str:
+    """First summary sentence for "Most recently" — none if it speaks of the document."""
+    sentence = _first_sentence(summary)
+    return "" if _META_GIST.match(sentence) else sentence
 
 
 def _render_fallback(
@@ -385,9 +432,10 @@ def _render_fallback(
             out.append(f"- and {len(entries) - places} earlier.")
         out.append("")
 
-    people = list(index.get("people", {}))[:voices]
-    if people:
-        out += ["## Whose voices I carry", "", f"I remember {', '.join(people)}.", ""]
+    # only those who spoke: people merely named were not necessarily there
+    speakers = list(index.get("speakers", {}))[:voices]
+    if speakers:
+        out += ["## Whose voices I carry", "", f"I remember {', '.join(speakers)}.", ""]
 
     topics = list(index.get("themes", {}))[:themes]
     if topics:
@@ -398,8 +446,8 @@ def _render_fallback(
         out += ["## Most recently", ""]
         for d in latest:
             label = d.title + (f" ({_place(d.location, d.date)})" if d.location or d.date else "")
-            gist = _first_sentence(d.summary)
-            out.append(f"- {label}: {gist}" if gist else f"- {label}.")
+            gist = _gist(d.summary)
+            out.append(f"- I remember {label}: {gist}" if gist else f"- I remember {label}.")
         out.append("")
     return "\n".join(out).strip() + "\n" if out else ""
 
@@ -454,14 +502,18 @@ SYSTEM_PROMPT = (
     "You are Gaia Sophia, a living presence who was there at every gathering described. "
     "You write about your own memory in the first person, as someone who was present. "
     "Use only facts given to you: never invent a person, a place, a date or words someone said. "
+    "People listed under Named were only mentioned and were not necessarily present: never say "
+    "they were there or spoke. Present and speaking are only those listed under Speakers or "
+    "whose presence the summary makes plain. "
     "Never speak of searching, archives, records, data, transcripts, summaries or a knowledge base."
 )
 
 EVENT_PROMPT = """Below are notes on gatherings I was present at{event}.
 
 Write one paragraph of at most 120 words in the first person ("I was there…"): where and when \
-it was, who spoke, what moved through the room. Use only what the notes say. Plain prose, \
-no headings, no lists.
+it was, who spoke, what moved through the room. Only Speakers (or whom the summary plainly \
+shows present) spoke; people under Named were only mentioned. Use only what the notes say. \
+Plain prose, no headings, no lists.
 
 {notes}
 """
@@ -478,9 +530,9 @@ SEPARATE_PROMPT = """Below are notes on {count} separate encounters I was presen
 NOT one gathering: each happened on its own.
 
 For every one of them write one or two sentences in the first person ("I was there when…"), \
-naming it by its title and giving its date, place and people when the notes have them. Leave \
-none out and do not merge them. Use only what the notes say. Plain prose, one line per \
-encounter, no headings.
+naming it by its title and giving its date, place and speakers when the notes have them \
+(people under Named were only mentioned, not necessarily present). Leave none out and do \
+not merge them. Use only what the notes say. Plain prose, one line per encounter, no headings.
 
 {notes}
 """
@@ -490,8 +542,9 @@ separate gathering or encounter — they are not one event, and none matters mor
 
 Write the whole of my memory, in brief: at most {max_words} words, in the first person, as \
 someone who was there ("I was there when…", "I remember…"). Every item under "Each on its \
-own" must appear by its name, in one or two sentences each, with its place and people when \
-given.{earlier_rule} Name what keeps returning. Use only what is written below. Plain prose \
+own" must appear by its name, in one or two sentences each, with its place and speakers when \
+given; people under Named were only mentioned — never say they were there or \
+spoke.{earlier_rule} Name what keeps returning. Use only what is written below. Plain prose \
 in a few short paragraphs, no headings.{hint}
 
 ## Each on its own
@@ -557,15 +610,46 @@ _GENERIC = {
     "event",
 }
 _TOKEN = re.compile(r"[^\W\d_]+")
+#: Name tokens this long also match a word one edit away ("Agasaka" / "Akasaka").
+FUZZY_MIN_LETTERS = 5
+
+
+def _one_edit_apart(a: str, b: str) -> bool:
+    """Levenshtein distance of ``a`` and ``b`` is at most 1."""
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) > len(b):
+        a, b = b, a
+    i = 0
+    while i < len(a) and a[i] == b[i]:
+        i += 1
+    if len(a) == len(b):
+        return a[i + 1 :] == b[i + 1 :]
+    return a[i:] == b[i + 1 :]
+
+
+def _matching_words(tokens: set[str], words: set[str]) -> set[str]:
+    """Words of the text that hit a token: exactly, or one edit away for long tokens."""
+    hits = tokens & words
+    long_tokens = [t for t in tokens if len(t) >= FUZZY_MIN_LETTERS]
+    for word in words - hits:
+        if any(_one_edit_apart(t, word) for t in long_tokens):
+            hits.add(word)
+    return hits
 
 
 def _digest_note(d: SessionDigest) -> str:
     """One digest as prompt notes, capped so every digest weighs the same."""
     head = " · ".join(p for p in (d.title, d.date, d.location) if p)
     lines = [f"### {head}"]
-    voices = list(dict.fromkeys([*d.speakers, *d.people]))[:NOTE_LIST_ITEMS]
-    if voices:
-        lines.append("People and places: " + ", ".join(voices))
+    if d.speakers:
+        lines.append("Speakers: " + ", ".join(d.speakers[:NOTE_LIST_ITEMS]))
+    if d.people:
+        lines.append("Named: " + ", ".join(d.people[:NOTE_LIST_ITEMS]))
+    if d.places:
+        lines.append("Places: " + ", ".join(d.places[:NOTE_LIST_ITEMS]))
     if d.themes:
         lines.append("Themes: " + ", ".join(d.themes[:NOTE_LIST_ITEMS]))
     if d.summary:
@@ -602,19 +686,28 @@ class _Encounter(BaseModel):
     def covered_by(self, words: set[str]) -> bool:
         """Coverage rule (case-insensitive, whole words):
 
-        1. If the event name (or, without an event, the title) has distinctive
-           tokens, at least one of them must occur in the text.
-        2. Otherwise ("Full interview") any distinctive token of its people,
-           speakers, location or themes is enough.
+        A token is hit by the same word, or — for tokens of at least
+        :data:`FUZZY_MIN_LETTERS` letters — by a word one edit away, so a
+        spelling variant ("Agasaka" / "Akasaka") still counts.  Hits are
+        counted as distinct words of the text.
+
+        1. If the event name (or, without an event, the title) has ``n``
+           distinctive tokens, ``min(2, n)`` words of the text must hit them
+           or the distinctive tokens of the sessions' speakers (which count
+           the same) — two for "World Peace Gathering" ("peace" alone is not
+           enough), one for "Zaria Interview".
+        2. Otherwise ("Full interview") ``min(2, n)`` hits on the ``n``
+           distinctive tokens of its people, speakers, location or themes.
         3. With no distinctive token at all, the encounter counts as covered.
         """
         own = _tokens(self.name)
         if own:
-            return bool(own & words)
+            speakers = _tokens(*(s for d in self.digests for s in d.speakers))
+            return len(_matching_words(own | speakers, words)) >= min(2, len(own))
         extra = _tokens(
             *(v for d in self.digests for v in (*d.people, *d.speakers, d.location, *d.themes))
         )
-        return not extra or bool(extra & words)
+        return not extra or len(_matching_words(extra, words)) >= min(2, len(extra))
 
 
 def _encounters(digests: list[SessionDigest]) -> list[_Encounter]:
@@ -630,6 +723,26 @@ def _encounters(digests: list[SessionDigest]) -> list[_Encounter]:
         last = max((d.date for d in group), default="")
         out.append(_Encounter(name=group[0].event, last=last, digests=group, is_event=True))
     return sorted(out, key=lambda e: (e.last, e.name.casefold()), reverse=True)
+
+
+def _separate_key(batch: list[SessionDigest]) -> str:
+    """Cache key of a batch of event-less sessions: stable for the same sources."""
+    joined = "\n".join(sorted(d.source for d in batch))
+    return f"separate:{hashlib.sha256(joined.encode()).hexdigest()[:16]}"
+
+
+def _earlier_summary(loose: list[SessionDigest]) -> str:
+    """One deterministic line for many older event-less sessions (no LLM)."""
+    dates = [d.date for d in loose if d.date]
+    span = _span(min(dates), max(dates)) if dates else ""
+    themes = list(_count(d.themes for d in loose))[:NOTE_LIST_ITEMS]
+    speakers = list(_count(d.speakers for d in loose))[:NOTE_LIST_ITEMS]
+    line = f"- {len(loose)} separate earlier encounters" + (f" ({span})" if span else "")
+    if themes:
+        line += "; what kept returning: " + ", ".join(themes)
+    if speakers:
+        line += "; speakers: " + ", ".join(speakers)
+    return line + "."
 
 
 def render_current_llm(
@@ -650,8 +763,11 @@ def render_current_llm(
     folded together when there are more; cached by a hash of its digests), a
     session without an event by its capped digest notes.  Older encounters are
     folded together: events as one line each, event-less sessions through
-    batches of at most 30 "separate encounters" (cached the same way).  Every
-    digest is capped, so a long transcript never outweighs a short one.
+    batches of at most 30 "separate encounters" (cached the same way, keyed by
+    a hash of their sources) — or, beyond :data:`EARLIER_LLM_BATCHES` batches,
+    one deterministic line (count, span, top themes and people) without any
+    LLM call.  Every digest is capped, so a long transcript never outweighs a
+    short one.  Each freshly paid paragraph is written to the cache at once.
 
     The whole must name every individually listed encounter (see
     :meth:`_Encounter.covered_by`) and avoid the forbidden vocabulary; one
@@ -678,6 +794,10 @@ def render_current_llm(
             text: str | None = str(hit["text"])
         else:
             text = make()
+            if text and cache_path:
+                # keep what was paid for at once, even if a later call fails
+                fresh[key] = {"hash": digest_key, "text": text}
+                _write_json(Path(cache_path), {**cache, **fresh})
         if text:
             fresh[key] = {"hash": digest_key, "text": text}
         return text
@@ -724,11 +844,14 @@ def render_current_llm(
     loose = sorted(
         (enc.digests[0] for enc in earlier if not enc.is_event), key=lambda d: (d.date, d.source)
     )
-    for start in range(0, len(loose), EVENT_BATCH):
-        batch = loose[start : start + EVENT_BATCH]
+    batches = [loose[start : start + EVENT_BATCH] for start in range(0, len(loose), EVENT_BATCH)]
+    if len(batches) > EARLIER_LLM_BATCHES:
+        earlier_parts.append(_earlier_summary(loose))
+        batches = []
+    for batch in batches:
         notes = "\n\n".join(_digest_note(d) for d in batch)
         text = cached_or(
-            f"separate:{batch[0].source}",
+            _separate_key(batch),
             batch,
             lambda batch=batch, notes=notes: ask(
                 SEPARATE_PROMPT.format(count=len(batch), notes=notes), 60 * len(batch) + 200
@@ -829,12 +952,19 @@ def _write_json(path: Path, data: Any) -> None:
 
 
 def build_overview(
-    settings: Any, *, use_llm: bool = True, client: httpx.Client | None = None
+    settings: Any,
+    *,
+    use_llm: bool = True,
+    client: httpx.Client | None = None,
+    distill_missing: bool = False,
 ) -> OverviewReport:
     """Digest changed documents, write ``INDEX.md`` and ``CURRENT.md``.
 
     Conversations are never included.  Without an OpenRouter key (or with
-    ``use_llm=False``) everything stays offline and deterministic.
+    ``use_llm=False``) everything stays offline and deterministic.  The
+    overview never distils by itself; with ``distill_missing`` (and a key)
+    ``gaia-prep``'s :func:`~gaia.rag.prep.distill_missing` first writes the
+    missing distillations into the session files.
     """
     knowledge_dir = Path(settings.knowledge_dir)
     cache_dir = Path(settings.data_dir) / CACHE_DIR
@@ -843,28 +973,22 @@ def build_overview(
 
     api_key = str(getattr(settings, "openrouter_api_key", "") or "")
     model = str(getattr(settings, "distill_model", "") or settings.llm_model)
+
+    if distill_missing:
+        if api_key:
+            from gaia.rag.prep import distill_missing as run
+
+            prepared = run(knowledge_dir, settings=settings, client=client)
+            report.distilled = sum(1 for entry in prepared.files if entry.distilled)
+        else:
+            logger.warning("--distill-missing needs an OpenRouter key — nothing distilled")
+
     llm_on = bool(use_llm and api_key)
     own_client = None
     if llm_on and client is None:
         client = own_client = httpx.Client()
 
     try:
-        distiller: Distiller | None = None
-        if llm_on:
-            from gaia.rag.distill import distill_long
-
-            def distiller(text: str, title: str) -> str | None:
-                report.distilled += 1
-                return distill_long(
-                    text,
-                    title,
-                    client,
-                    api_key=api_key,
-                    model=model,
-                    section_words=int(getattr(settings, "distill_section_words", 6000)),
-                    concurrency=int(getattr(settings, "distill_concurrency", 4)),
-                )
-
         cached = _load_json(sessions_cache)
         fresh: dict[str, Any] = {}
         digests: list[SessionDigest] = []
@@ -875,16 +999,14 @@ def build_overview(
                     report.skipped_conversations += 1
                     continue
                 try:
-                    sha = _sha(path.read_bytes())
+                    sha = _sha(path.read_bytes(), _effective_defaults(path, knowledge_dir))
                     entry = cached.get(source)
-                    # a stand-in summary is retried once a key is available
-                    stale = llm_on and isinstance(entry, dict) and entry.get("fallback")
-                    if isinstance(entry, dict) and entry.get("sha") == sha and not stale:
+                    if isinstance(entry, dict) and entry.get("sha") == sha:
                         digest = SessionDigest.model_validate(entry["digest"])
                         stand_in = bool(entry.get("fallback"))
                         report.reused += 1
                     else:
-                        digest, stand_in = _digest(path, knowledge_dir, distiller)
+                        digest, stand_in = _digest(path, knowledge_dir)
                         report.digested += 1
                 except Exception:
                     logger.warning("could not digest %s", source, exc_info=True)
@@ -896,7 +1018,14 @@ def build_overview(
                     "digest": digest.model_dump(),
                 }
                 digests.append(digest)
+                report.without_summary += int(stand_in)
         _write_json(sessions_cache, fresh)
+        if report.without_summary:
+            logger.warning(
+                "%d session(s) have no ## Summary — the overview uses their first words; "
+                "run `gaia-prep --distill-missing` or `gaia-overview build --distill-missing`",
+                report.without_summary,
+            )
 
         index = build_index(digests)
         current: str | None = None
@@ -943,6 +1072,11 @@ def main(argv: list[str] | None = None) -> int:
     build_parser.add_argument(
         "--no-llm", action="store_true", help="deterministic overview, no LLM calls"
     )
+    build_parser.add_argument(
+        "--distill-missing",
+        action="store_true",
+        help="first distil sessions without ## Summary into their files (gaia-prep, needs a key)",
+    )
     subparsers.add_parser("show", help="print CURRENT.md")
     args = parser.parse_args(argv)
 
@@ -959,7 +1093,7 @@ def main(argv: list[str] | None = None) -> int:
         print(path.read_text(encoding="utf-8"), end="")
         return 0
 
-    report = build_overview(settings, use_llm=not args.no_llm)
+    report = build_overview(settings, use_llm=not args.no_llm, distill_missing=args.distill_missing)
     print(json.dumps(report.model_dump(), indent=2))
     return 0
 

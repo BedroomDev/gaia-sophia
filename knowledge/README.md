@@ -96,11 +96,15 @@ add these headings between the title and `## Transcript`:
 * `## Summary` — about 150 words
 * `## Themes` — one line
 * `## Key statements` — verbatim quotes from the transcript, as bullets
-* `## People and places` — one line
+* `## People` — one line, the people named
+* `## Places` — one line, the places named
 
 Chunks from the first three are flagged `distilled`. Gaia's idle musings start
-from them, and `gaia-overview` builds `CURRENT.md` from the summary, themes and
-people. `gaia-eval init` takes its questions from the key statements.
+from them, and `gaia-overview` builds `CURRENT.md` from the summary, themes,
+people and places. `gaia-eval init` takes its questions from the key statements.
+Files distilled earlier carry a single `## People and places` line instead;
+it is still read (as people), and `gaia-prep --redistill` rewrites it into the
+two new sections.
 
 ## Folder defaults: `_meta.yaml`
 
@@ -126,7 +130,7 @@ For `gaia-transcribe`, a `_meta.yaml` may also carry `num_speakers` and
 
 * The body is split on markdown headings first; the heading path is stored as
   `section` metadata.
-* Each section is then windowed to roughly 400 words with a 60-word overlap
+* Each section is then windowed to roughly 250 words with a 40-word overlap
   (`GAIA_CHUNK_MAX_WORDS`, `GAIA_CHUNK_OVERLAP_WORDS`).
 * Speaker and timestamp lines are never split mid-line, so transcript turns
   stay readable when Gaia reads them out.
@@ -148,6 +152,7 @@ uv run gaia-transcribe PATH --recursive             # recordings -> sessions/
 uv run gaia-prep PATH                               # text transcripts -> sessions/
 uv run gaia-ingest ingest [--overview]              # index new and changed files
 uv run gaia-ingest ingest --reset                   # rebuild the index from scratch
+uv run gaia-prep --redistill [PREFIX]               # distil existing sessions again
 uv run gaia-ingest status [--sources]               # what is currently indexed
 uv run gaia-overview build                          # INDEX.md and CURRENT.md
 uv run gaia-eval init && uv run gaia-eval run       # measure retrieval

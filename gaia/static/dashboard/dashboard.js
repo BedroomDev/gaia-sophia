@@ -88,7 +88,8 @@ function setFade(seconds) {
 /** The full sphere state: colours, effect, tempo and brightness. */
 function paintSphere(state) {
   const drawn = sphere.paint(state);
-  if (drawn) el.sphereState.textContent = drawn.effect + ' · ' + pct(drawn.level) + '%';
+  if (!drawn) return;
+  el.sphereState.textContent = drawn.effect + ' · ' + pct(drawn.level) + '%';
   syncControls(state);
 }
 
@@ -441,8 +442,7 @@ function connect() {
   stream.addEventListener('scene_changed', (d) => {
     renderScene(d.scene);
     addEvent('scene_changed', d);
-    setFade(d.transition_s);
-    refreshSphere();
+    refreshSphere(d.transition_s);
   });
   stream.addEventListener('sphere_changed', (d) => {
     setFade(d.transition_s);
@@ -463,10 +463,11 @@ function connect() {
 /* ---------- boot ---------- */
 
 /** /health carries the scene's full sphere state, which the events do not. */
-async function refreshSphere() {
+async function refreshSphere(fadeS) {
   try {
     const health = await (await fetch('/health')).json();
     if (health.scene) {
+      if (fadeS !== undefined) setFade(fadeS);
       paintSphere(health.scene.sphere);
       renderScene(health.scene.scene);
     }

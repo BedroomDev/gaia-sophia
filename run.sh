@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Gaia Sophia — full run (voice + heartbeat + dashboard)
+# Gaia Sophia — full run (voice + dashboard; the heartbeat follows GAIA_HEARTBEAT_ENABLED in .env)
 # Port: $GAIA_PORT, else GAIA_PORT= from .env, else 8000 (e.g. GAIA_PORT=8010 ./run.sh).
 set -u
 cd "$(dirname "$0")"

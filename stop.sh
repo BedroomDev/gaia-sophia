@@ -1,28 +1,32 @@
 #!/usr/bin/env bash
 # Stop Gaia Sophia — only the server this checkout started, never anything else.
 #
-# 1. The PID in data/gaia-server.pid (written by gaia-server) gets TERM, up to
+# 1. The PID in <GAIA_DATA_DIR>/gaia-server.pid (written by gaia-server) gets TERM, up to
 #    10 s to shut down gracefully, then KILL.
 # 2. Without a usable PID file: whatever listens on the port — but only if its
 #    command line is a gaia-server.  No `pkill -f`: that hits unrelated shells.
 #
 # Port: $GAIA_PORT, else GAIA_PORT= from .env, else 8000.
+# Data dir: $GAIA_DATA_DIR, else GAIA_DATA_DIR= from .env, else data.
 set -u
 cd "$(dirname "$0")"
 
-PID_FILE="data/gaia-server.pid"
-
-port() {
-  if [ -n "${GAIA_PORT:-}" ]; then
-    echo "$GAIA_PORT"
+# env_value NAME DEFAULT: environment, else last NAME= line of .env, else DEFAULT.
+env_value() {
+  local name=$1 default=$2 value="${!1:-}"
+  if [ -n "$value" ]; then
+    echo "$value"
     return
   fi
-  local from_env=""
   if [ -f .env ]; then
-    from_env=$(grep -E '^[[:space:]]*GAIA_PORT=' .env | tail -n 1 | cut -d= -f2- | tr -d ' "'"'"'\r')
+    value=$(grep -E "^[[:space:]]*${name}=" .env | tail -n 1 | cut -d= -f2- | tr -d ' "'"'"'\r')
   fi
-  echo "${from_env:-8000}"
+  echo "${value:-$default}"
 }
+
+PID_FILE="$(env_value GAIA_DATA_DIR data)/gaia-server.pid"
+
+port() { env_value GAIA_PORT 8000; }
 
 alive() { kill -0 "$1" 2>/dev/null; }
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -88,21 +89,41 @@ def parse_front_matter(text: str) -> tuple[dict[str, Any], str]:
     return {}, text
 
 
+def with_defaults(front: Mapping[str, Any], defaults: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Fill ``front``'s missing or empty values from ``defaults`` (never ``title``).
+
+    A front-matter value counts as empty when it is ``None``, ``""`` or ``[]``;
+    every other value, including ``False`` and ``0``, wins over the default.
+    """
+    merged = dict(front or {})
+    for key, value in dict(defaults or {}).items():
+        if key == "title":
+            continue
+        current = merged.get(key)
+        if current is None or current == "" or current == []:
+            merged[key] = value
+    return merged
+
+
 def chunk_text(
     text: str,
     source: str,
     max_words: int = 400,
     overlap_words: int = 60,
+    *,
+    defaults: Mapping[str, Any] | None = None,
 ) -> list[Chunk]:
     """Chunk ``text`` into overlapping, heading-scoped :class:`Chunk` objects.
 
     ``source`` is the document identifier (usually a path relative to the
-    knowledge directory).  Empty chunks are never produced; an empty document
+    knowledge directory).  ``defaults`` (folder ``_meta.yaml`` values) fill
+    front-matter keys that are missing or empty; the title still comes from
+    the file alone.  Empty chunks are never produced; an empty document
     yields an empty list.
     """
     front, body = parse_front_matter(text)
     title = _resolve_title(front, body, source)
-    meta = normalise_meta(front, source)
+    meta = normalise_meta(with_defaults(front, defaults), source)
     chunks: list[Chunk] = []
     for section, section_text in _split_sections(body):
         if _body_words(section_text) < MIN_SECTION_WORDS:

@@ -688,7 +688,7 @@ def _relative(path: Path, base: Path) -> str:
 
 
 def _distill(body: str, title: str, settings: Settings) -> str | None:
-    from gaia.rag.distill import distill_long
+    from gaia.rag.distill import DISTILL_CACHE_DIR, distill_long
 
     with httpx.Client() as client:
         return distill_long(
@@ -699,6 +699,7 @@ def _distill(body: str, title: str, settings: Settings) -> str | None:
             model=settings.distill_model or settings.llm_model,
             section_words=settings.distill_section_words,
             concurrency=settings.distill_concurrency,
+            cache_dir=Path(settings.data_dir) / DISTILL_CACHE_DIR,
         )
 
 

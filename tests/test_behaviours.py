@@ -690,3 +690,11 @@ def test_the_musing_prompt_speaks_from_her_own_memory() -> None:
         "for the future that the memory sparks. Never mention searching, archives or "
         "records. Plain speakable words, no quotes-of-people, no markdown."
     )
+
+
+async def test_flagged_chunk_without_a_distilled_section_is_dropped() -> None:
+    class IgnoresWhere:
+        def random_chunk(self, where: Any = None) -> FakeHit:
+            return raw("Interviewer: so, tell me about the water.")
+
+    assert await Reflection._flagged_distilled_chunk(IgnoresWhere()) is None

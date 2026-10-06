@@ -26,6 +26,7 @@ def settings(tmp_path: Path) -> Settings:
         knowledge_dir=tmp_path / "knowledge",
         data_dir=tmp_path / "data",
         scenes_dir="scenes",
+        query_translation=False,
         openrouter_api_key="test-key",
         llm_model="test/model",
     )

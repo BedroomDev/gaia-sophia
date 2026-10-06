@@ -22,9 +22,10 @@ def test_scale_defaults() -> None:
     assert s.search_recency_weight == 0.1
     assert s.search_recency_halflife_days == 365.0
     assert s.conversations_searchable is False
-    assert s.chunk_max_words == 400
-    assert s.chunk_overlap_words == 60
+    assert s.chunk_max_words == 250
+    assert s.chunk_overlap_words == 40
     assert s.embed_batch_size == 64
+    assert s.local_max_seq_length == 0
     assert s.distill_model == ""
     assert s.distill_section_words == 6000
     assert s.distill_concurrency == 4

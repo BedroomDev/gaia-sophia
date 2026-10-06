@@ -392,7 +392,7 @@ class Reflection(Behaviour):
         except Exception:
             logger.debug("Filtered random_chunk failed, drawing instead", exc_info=True)
             return None
-        if result is None or _is_conversation(result):
+        if result is None or _is_conversation(result) or not _is_distilled(result):
             return None
         return result
 

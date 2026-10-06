@@ -740,7 +740,19 @@ class Brain:
         """
         results = result.get("results") if isinstance(result, dict) else None
         found = [hit for hit in (results or []) if isinstance(hit, dict)]
-        block = memory_block(found, about, int(self.settings.recall_max_chars)) if found else ""
+        block = ""
+        if found:
+            # ``_trim_json`` cuts hard at TOOL_RESULT_CHARS, and JSON escaping makes
+            # quotes/newlines longer: shrink the block until the serialised result fits.
+            budget = min(int(self.settings.recall_max_chars), TOOL_RESULT_CHARS - 200)
+            while budget > 0:
+                block = memory_block(found, about, budget)
+                payload = json.dumps({"memories": block}, ensure_ascii=False)
+                if len(payload) <= TOOL_RESULT_CHARS:
+                    break
+                budget -= 200
+            else:
+                block = ""
         if not block:
             return {"memories": "", "note": NOTHING_REMEMBERED_NOTE}
         return {"memories": block}

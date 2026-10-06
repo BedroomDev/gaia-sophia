@@ -63,6 +63,7 @@ def settings(tmp_path: Path) -> Settings:
         knowledge_dir=tmp_path / "knowledge",
         data_dir=tmp_path / "data",
         scenes_dir="scenes",
+        query_translation=False,
         elevenlabs_webhook_secret=SECRET,
         ingest_on_webhook=False,
     )

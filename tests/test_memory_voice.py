@@ -24,6 +24,7 @@ from gaia.conversation.brain import (
     THINKING_PHRASES,
     TOOLS,
     Brain,
+    _trim_json,
 )
 from gaia.conversation.memory import (
     GESTURE_BRIDGES,
@@ -840,3 +841,20 @@ async def test_a_timeout_after_a_bridge_ends_in_the_fallback(
     utterances = events(deps, "agent_utterance")
     assert len(utterances) == 1
     assert utterances[0].data["text"] == reply.text == " ".join(seen)
+
+
+def test_recall_result_is_always_valid_json_with_whole_passages(
+    deps: Deps, settings: Settings
+) -> None:
+    brain = Brain(with_search(deps, FakeSearch()), settings)
+    long = ('She said "the fire\nkept us warm" and we all "sang". ' * 30).strip()
+    found = [{"text": long, "title": f"Night {i}", "source": f"s{i}.md"} for i in range(4)]
+
+    memories = brain._as_memories({"results": found}, "the fire")
+    parsed = json.loads(_trim_json(memories))
+
+    assert parsed["memories"] == memories["memories"]
+    block = memory_block(found, "the fire", len(parsed["memories"]))
+    assert parsed["memories"]
+    for line in parsed["memories"].splitlines():
+        assert line in block.splitlines()

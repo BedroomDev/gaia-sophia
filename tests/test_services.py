@@ -23,6 +23,7 @@ def settings(tmp_path: Path) -> Settings:
         knowledge_dir=tmp_path / "knowledge",
         data_dir=tmp_path / "data",
         scenes_dir="scenes",
+        query_translation=False,
     )
 
 
@@ -244,3 +245,12 @@ async def test_display_needs_something_to_show(deps: Deps) -> None:
     cleared = await services.display(deps, clear=True)
     assert cleared["ok"] is True
     assert cleared["clear"] is True
+
+
+def test_the_network_guard_blocks_foreign_hosts(network_violations: list[str]) -> None:
+    import socket
+
+    with pytest.raises(OSError):
+        socket.getaddrinfo("example.org", 443)
+    assert network_violations
+    network_violations.clear()

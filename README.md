@@ -117,8 +117,9 @@ key only logs a warning). The port is `$GAIA_PORT`, else `GAIA_PORT=` from
 `.env`, else 8000 — for example `GAIA_PORT=8010 ./run.sh`. The background
 behaviours (musings, idle return) run only with `GAIA_HEARTBEAT_ENABLED=true`.
 
-The server writes its process id to `data/gaia-server.pid`. `stop.sh` sends
-TERM to that process, waits up to 10 s, then KILL; without a usable PID file it
+The server writes its process id to `gaia-server.pid` in `GAIA_DATA_DIR`
+(default `data/`). `stop.sh` looks for it there — `$GAIA_DATA_DIR`, else
+`GAIA_DATA_DIR=` from `.env`, else `data` — and sends TERM to that process, waits up to 10 s, then KILL; without a usable PID file it
 looks at whatever listens on the port. Before killing anything it checks that
 the process really is Gaia — it never uses `pkill -f` and leaves other
 programs on the port alone. On Ctrl-C or TERM the server tells its open event
@@ -473,17 +474,33 @@ filename and text.
 
 - Idempotent: the sha256 of each original is recorded in
   `data/prep_manifest.json`, so a file is imported once.
+- Content duplicates: the same talk in two formats (an `.srt` and the cleaned
+  `.txt`) is imported once. A file whose text is already contained in a session
+  of the same target folder — on disk or imported earlier in the run — is
+  reported as `skipped-duplicate` with the session it duplicates; nothing is
+  written, and nothing is ever deleted or overwritten. A new, longer transcript
+  that contains an existing one is imported (with a warning).
 - The originals are moved to `knowledge/raw/<their relative path>` unless you
   pass `--keep`. A file that fails is reported and does not stop the run.
 - `--event --date --location --language --speakers "A,B" --session` apply to
   every file of the run.
-- `--distill` adds `## Summary`, `## Themes`, `## Key statements` and
-  `## People and places` through OpenRouter (`GAIA_DISTILL_MODEL`, else
+- `--distill` adds `## Summary`, `## Themes`, `## Key statements`,
+  `## People` and `## Places` through OpenRouter (`GAIA_DISTILL_MODEL`, else
   `GAIA_LLM_MODEL`). Long transcripts are summarised section by section and
   combined (`GAIA_DISTILL_SECTION_WORDS`, `GAIA_DISTILL_CONCURRENCY`); a key
   statement is kept only if it appears verbatim in the transcript.
   `--distill-missing` does this for every session file that has no
   `## Summary` yet — including the output of `gaia-transcribe`.
+  `--redistill [PREFIX]` replaces the distillation of existing sessions (only
+  those whose path below `knowledge/` starts with `PREFIX`, for example
+  `sessions/up-games/`; without a prefix, all of them). Front matter and
+  transcript stay byte for byte; a file without a `## Transcript` line, or one
+  the LLM returns nothing for, is reported as `failed` and left alone. It
+  respects `--dry-run`, and like `--distill-missing` it replaces the normal
+  import.
+- The notes of long transcripts are cached in `data/distill/`, so a run that
+  was interrupted, or a second distillation of the same text, does not pay for
+  them again.
 - `--dry-run` reports without writing. `--knowledge-dir` overrides
   `GAIA_KNOWLEDGE_DIR`.
 
@@ -504,31 +521,77 @@ to sources whose path below `knowledge/` starts with the prefix; `--limit N`
 indexes at most N new or changed files.
 
 Only `.md` and `.txt` files are indexed. `raw/`, `inbox/`, `eval/`, dot-files,
-`README.md`, `CURRENT.md` and `INDEX.md` are skipped. A change of the index
-format (`INDEX_VERSION`, part of every file's hash) re-indexes everything on the
-next run. `status` prints JSON with chunk counts, `by_kind` and `by_event`;
-`--sources` also lists every indexed source.
+`README.md`, `CURRENT.md` and `INDEX.md` are skipped. Every file's hash is
+salted with the index format (`INDEX_VERSION`), the chunk settings, the embedder
+(its name and `max_seq_length`) and the folder defaults from `_meta.yaml`, so
+changing any of them re-indexes the affected files on the next run — no
+`--reset` needed. `status` prints JSON with chunk counts, `by_kind`, `by_event`
+and the current `index_salt`; `--sources` also lists every indexed source.
+
+- **Folder defaults.** The `_meta.yaml` values (event, location, ...) are part of
+  the chunk metadata, so search filters see them even when a file's own front
+  matter does not; editing a `_meta.yaml` re-indexes the files below it.
+  Sessions in `sessions/misc/` have no event.
+- **Stubs.** A file that yields no chunks (a heading and nothing else) is noted
+  in the manifest and skipped until it changes; it is counted as `skipped` and
+  does not touch the index.
+- **One ingest at a time.** `ingest.lock` (next to the manifest, `data/` by default) is held
+  for the whole run. The CLI waits up to 30 s for a running ingest and then
+  stops with a message (exit 1); the ingest the server runs after a
+  conversation is skipped and caught up by the next run. A lock file left over
+  from a crashed run blocks nothing.
+- **Changing the embedder.** Vectors of a different dimension do not mix: if the
+  embedder no longer fits the index, `gaia-ingest` stops before touching
+  anything and names both dimensions. Run `gaia-ingest ingest --reset` (it
+  recreates the collection for the new dimension) and restart the server, which
+  keeps the old index open until then.
 
 With `GAIA_EMBEDDER=hash` (the default) this works entirely offline but only
 matches words; for search worth the name use `GAIA_EMBEDDER=local` (the
 multilingual MiniLM model, `uv sync --extra local`, offline once cached) or
-`openai` (with `GAIA_OPENAI_API_KEY`). Chunking is `GAIA_CHUNK_MAX_WORDS` (400)
-with `GAIA_CHUNK_OVERLAP_WORDS` (60); changing either needs a re-ingest.
+`openai` (with `GAIA_OPENAI_API_KEY`). Chunking is `GAIA_CHUNK_MAX_WORDS` (250)
+with `GAIA_CHUNK_OVERLAP_WORDS` (40); changing either re-indexes the files on
+the next `gaia-ingest ingest`. `GAIA_LOCAL_MAX_SEQ_LENGTH` (0 = the model's own
+window, 128 tokens for the default MiniLM model) sets the embedding window of
+the local embedder and likewise re-indexes; `gaia-eval sweep` measures such
+variants without touching the index.
+
+Measured 6 Oct 2026, with `gaia-eval sweep` on the real index: 70 gold
+questions, 35 literal quotes and 35 visitor questions paraphrased by an LLM,
+a hit counting only in transcript text, k=5, hybrid search. Paraphrased
+questions were found in the top 5 in 63-74 % of cases, depending on the
+variant (hit rate, MRR in brackets): 400:60 with the standard window 0.686
+(0.550), 250:40 0.743 (0.617), 200:30 0.714 (0.619), 120:20 0.743 (0.549),
+400:60 with window 512 0.686 (0.561), 250:40 with window 384 0.629 (0.470).
+With 35 questions the differences are within noise (one or two questions), and
+a larger embedding window did not help. 250/40 became the default because it
+was ahead of or level with the others in both runs and fits the model's
+128-token window better. The bigger lever for paraphrased questions is
+probably a better embedding model or a reranker, to be checked with
+`gaia-eval sweep` and a larger question set. Hybrid search found literal
+quotes in 97-100 % of cases in every variant.
 
 ### `gaia-overview` — the whole in brief
 
 ```bash
-uv run gaia-overview build [--no-llm]
+uv run gaia-overview build [--no-llm] [--distill-missing]
 uv run gaia-overview show
 ```
 
-Writes `knowledge/INDEX.md` (events, people and themes with counts) and
-`knowledge/CURRENT.md` (at most `GAIA_OVERVIEW_MAX_WORDS`, 350, in her own
-voice). Per-session digests come from the `## Summary`, `## Themes` and
-`## People and places` sections and are cached in `data/overview/`, so only
-changed sessions are read again. With an OpenRouter key `CURRENT.md` is written
-by the LLM, one paragraph per event and then the whole; without one, or with
-`--no-llm`, a deterministic text is rendered. Visitor conversations never enter
+Writes `knowledge/INDEX.md` (events, people, places and themes with counts;
+the places table only when there are any) and `knowledge/CURRENT.md` (at most
+`GAIA_OVERVIEW_MAX_WORDS`, 350, in her own voice). Per-session digests come
+from the `## Summary`, `## Themes`, `## People` and `## Places` sections (older
+files with `## People and places` still count as people) and are cached in
+`data/overview/`, so only changed sessions are read again, and a changed
+`_meta.yaml` counts as a change. The overview never distils sessions itself: a
+session without `## Summary` is represented by its first words, and the build
+logs how many (`without_summary`) and points to `gaia-prep --distill-missing`.
+`--distill-missing` does that first, in the same run (it needs the OpenRouter
+key). With a key `CURRENT.md` is written by the LLM, one paragraph per event
+and then the whole, each paragraph cached as soon as it is paid for; with many
+sessions the older loose ones are summed up in one plain line instead of more
+LLM calls. Without a key, or with `--no-llm`, a deterministic text is rendered. Visitor conversations never enter
 it. The brain appends `CURRENT.md` to its system prompt. Both files are
 gitignored.
 
@@ -536,6 +599,8 @@ gitignored.
 
 ```bash
 uv run gaia-eval init                   # goldfile from the sessions' key statements
+uv run gaia-eval init --paraphrase      # ...plus a visitor question in other words per quote
+uv run gaia-eval sweep                  # compare chunking and window variants
 uv run gaia-eval run --mode both        # hybrid and vector side by side
 uv run gaia-eval run --min-hit 0.8      # exit 1 below this hit rate (for scripts)
 ```
@@ -549,6 +614,32 @@ an optional `k` and an `expect` block (`source_contains`, `title_contains`,
 (`--mode hybrid|vector|both`, default `hybrid`; `--gold`, `--k`). It works
 against the local index and never uses the network. Exit code 2 if the goldfile
 is missing or unreadable.
+
+`init --paraphrase` adds, per quote, a second entry (`kind: paraphrase`) whose
+question an LLM wrote in its own words, avoiding the quote's distinctive
+phrases; the quote stays as `kind: quote`. It needs `GAIA_OPENROUTER_API_KEY`
+(model `GAIA_DISTILL_MODEL`, else `GAIA_LLM_MODEL`) and writes nothing without
+it. Entries without `kind` count as quotes. When a goldfile mixes kinds, `run`
+adds one line per kind under the totals.
+
+`sweep` indexes the knowledge once per variant in a temporary directory —
+`data/` is never written — and scores hybrid and vector search on each:
+
+```bash
+uv run gaia-eval sweep                                   # the default variants
+uv run gaia-eval sweep --variant 250:40:0 --variant 250:40:384 --k 5
+uv run gaia-eval sweep --json > sweep.json
+```
+
+A variant is `WORDS:OVERLAP:SEQ` (chunk words, overlap words, embedding window
+in tokens; `0` = the model's own). The defaults are `400:60:0`, `400:60:256`,
+`400:60:512`, `250:40:0`, `250:40:256`, `250:40:384`, `180:30:0`, `180:30:256`
+and `120:20:0`. The table has one line per group (`all`, plus each `kind` when
+there is more than one) and variant, with the columns `group variant chunks
+hybrid_hit hybrid_mrr vector_hit vector_mrr`; the vector columns show the
+effect of the window. By default only transcript chunks count; `--include-distilled`
+adds summaries and key statements, `--gold` and `--k` as for `run`. The
+embedding window only has an effect with `GAIA_EMBEDDER=local`.
 
 ### Metadata
 
@@ -575,7 +666,10 @@ Gaia's memory search (`gaia/rag/search.py`) combines a vector search with a
 keyword search (BM25, built in memory in the background and never waited for),
 merges the two rankings by reciprocal-rank fusion and favours recent sessions
 slightly. Matches can be narrowed by event, speaker, kind and date. Until the
-keyword index is ready, search is vector-only.
+keyword index is ready, search is vector-only. A running server notices an
+ingest run by another process within about 30 s and rebuilds the keyword index
+in the background; the one blind spot is an outside change that leaves the
+chunk count the same, which is noticed only after a restart.
 
 | setting | default | effect |
 | --- | --- | --- |

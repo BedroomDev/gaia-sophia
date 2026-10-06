@@ -24,10 +24,13 @@ function setState(state) {
 }
 
 /** /health carries the scene's full sphere state, which the events do not. */
-async function refreshSphere() {
+async function refreshSphere(fadeS) {
   try {
     const health = await (await fetch('/health')).json();
-    if (health.scene) paint(health.scene.sphere);
+    if (health.scene) {
+      if (fadeS !== undefined) sphere.setFade(fadeS);
+      paint(health.scene.sphere);
+    }
     if (health.heartbeat) sphere.setBpm(health.heartbeat.bpm);
   } catch (err) { /* the stream stays the source of truth */ }
 }
@@ -45,8 +48,7 @@ feed.on('sphere_changed', (d) => {
   paint(d.sphere);
 });
 feed.on('scene_changed', (d) => {
-  sphere.setFade(d.transition_s);
-  refreshSphere();
+  refreshSphere(d.transition_s);
 });
 feed.on('beat', (d) => {
   if (d.bpm) sphere.setBpm(d.bpm);

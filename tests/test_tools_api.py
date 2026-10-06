@@ -24,6 +24,7 @@ def settings(tmp_path: Path) -> Settings:
         chroma_dir=tmp_path / "chroma",
         knowledge_dir=tmp_path / "knowledge",
         scenes_dir="scenes",
+        query_translation=False,
         tool_secret=SECRET,
     )
 

@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import unicodedata
@@ -67,10 +68,14 @@ ACTION_SKIPPED_DUPLICATE = "skipped-duplicate"
 ACTION_SKIPPED_IMPORTED = "skipped-imported"
 ACTION_FAILED = "failed"
 ACTION_DISTILLED = "distilled"
+ACTION_REDISTILLED = "redistilled"
 
 #: Folder (below the knowledge dir) that ``gaia-prep`` without paths also scans.
 INBOX_DIR = "inbox"
 MANIFEST_FILE = "prep_manifest.json"
+
+#: Folder below ``settings.data_dir`` where ``distill_long`` caches its map notes.
+DISTILL_CACHE_DIR = "distill"
 
 _ZERO_WIDTH = re.compile("[\u200b\u200c\u200d\u2060\ufeff]")
 _WHITESPACE = re.compile(r"\s+")
@@ -461,6 +466,10 @@ class PrepReport(BaseModel):
     def failed(self) -> int:
         return sum(1 for file in self.files if file.action == ACTION_FAILED)
 
+    @property
+    def redistilled(self) -> int:
+        return sum(1 for file in self.files if file.action == ACTION_REDISTILLED)
+
 
 class _Document(BaseModel):
     """One extracted transcript, before anything is written."""
@@ -704,6 +713,49 @@ def _build_document(
     return meta, body
 
 
+_TIMESTAMP = re.compile(r"\[\d{1,2}:\d{2}:\d{2}\]")
+_SPEAKER_PREFIX = re.compile(r"\*\*[^*\n]+?:\*\*")
+_WORD = re.compile(r"\w+")
+_TRANSCRIPT_LINE = re.compile(r"^## Transcript[ \t\r]*$", re.MULTILINE)
+_H1_LINE = re.compile(r"^# (.+?)[ \t\r]*$", re.MULTILINE)
+
+
+def _comparable(text: str) -> str:
+    """Reduce a transcript to its words: no timestamps, no speaker labels, no punctuation."""
+    text = _SPEAKER_PREFIX.sub(" ", _TIMESTAMP.sub(" ", text))
+    return " ".join(word.lower() for word in _WORD.findall(text))
+
+
+def _folder_texts(
+    folder: Path, knowledge: Path, cache: dict[Path, list[tuple[str, str]]]
+) -> list[tuple[str, str]]:
+    """``(path below knowledge, comparable transcript)`` of the sessions in ``folder``.
+
+    Read once per run and cached; the caller appends what the run imports.
+    """
+    if folder not in cache:
+        texts: list[tuple[str, str]] = []
+        if folder.is_dir():
+            for path in sorted(folder.glob("*.md")):
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                match = _TRANSCRIPT_LINE.search(text)
+                transcript = text[match.end() :] if match else _split_front_matter(text)[1]
+                texts.append((path.relative_to(knowledge).as_posix(), _comparable(transcript)))
+        cache[folder] = texts
+    return cache[folder]
+
+
+def _contained_in(comparable: str, known: list[tuple[str, str]]) -> str | None:
+    """Return the path of the first known session that contains ``comparable``."""
+    for existing, text in known:
+        if is_contained(comparable, text):
+            return existing
+    return None
+
+
 def prep_tree(
     paths: list[Path | str],
     knowledge_dir: Path | str,
@@ -720,7 +772,11 @@ def prep_tree(
     Metadata priority: ``defaults`` (CLI overrides) > the file's own front matter
     > ``_meta.yaml``/folder defaults > guessed.  Each file is imported once: the
     sha256 of the original maps to its output in ``data/prep_manifest.json``.
-    A failing file is reported as ``failed`` and never stops the run.
+    A file whose text is already contained in a session of the same target
+    folder (on disk or imported earlier in this run, e.g. the ``.srt`` and the
+    cleaned ``.txt`` of one talk) is ``skipped-duplicate``: nothing is written,
+    its sha256 maps to that original session.  Nothing is ever deleted or
+    overwritten.  A failing file is reported as ``failed`` and never stops the run.
     """
     knowledge = Path(knowledge_dir)
     overrides = {k: v for k, v in (defaults or {}).items() if v not in (None, "")}
@@ -732,6 +788,7 @@ def prep_tree(
     settings = settings or get_settings()
     manifest_path = Path(settings.data_dir) / MANIFEST_FILE
     manifest = _load_manifest(manifest_path)
+    folder_cache: dict[Path, list[tuple[str, str]]] = {}
 
     owned_client = None
     if distill_enabled and client is None:
@@ -752,10 +809,30 @@ def prep_tree(
                 model = schema.SessionMeta.model_validate(meta)
                 entry.title, entry.date = model.title, model.date
                 entry.words = len(body.split())
+                target = schema.session_path(knowledge, model)
+                known_texts = _folder_texts(target.parent, knowledge, folder_cache)
+                comparable = _comparable(body)
+                original = _contained_in(comparable, known_texts)
+                if original is not None:
+                    entry.action = ACTION_SKIPPED_DUPLICATE
+                    entry.duplicate_of = original
+                    logger.info("%s is contained in %s — no session written", file, original)
+                    if not dry_run:
+                        manifest[digest] = original
+                        _save_manifest(manifest_path, manifest)
+                        if move:
+                            _move_original(file, _raw_relative(file, root, knowledge), knowledge)
+                    continue
+                for existing, text in known_texts:
+                    if is_contained(text, comparable):
+                        logger.warning(
+                            "%s contains the already imported %s — importing it anyway",
+                            file,
+                            existing,
+                        )
                 if dry_run:
-                    entry.output = (
-                        schema.session_path(knowledge, model).relative_to(knowledge).as_posix()
-                    )
+                    entry.output = target.relative_to(knowledge).as_posix()
+                    known_texts.append((entry.output, comparable))
                     continue
                 distilled = None
                 if distill_enabled:
@@ -767,10 +844,12 @@ def prep_tree(
                         model=settings.distill_model or settings.llm_model,
                         section_words=settings.distill_section_words,
                         concurrency=settings.distill_concurrency,
+                        cache_dir=Path(settings.data_dir) / DISTILL_CACHE_DIR,
                     )
                 written = schema.write_session(knowledge, model, body, distilled)
                 entry.output = written.relative_to(knowledge).as_posix()
                 entry.distilled = distilled is not None
+                known_texts.append((entry.output, comparable))
                 manifest[digest] = entry.output
                 _save_manifest(manifest_path, manifest)
                 if move:
@@ -851,6 +930,7 @@ def distill_missing(
                     model=settings.distill_model or settings.llm_model,
                     section_words=settings.distill_section_words,
                     concurrency=settings.distill_concurrency,
+                    cache_dir=Path(settings.data_dir) / DISTILL_CACHE_DIR,
                 )
                 if not distilled:
                     entry.action = ACTION_FAILED
@@ -881,6 +961,103 @@ def _split_front_matter(text: str) -> tuple[str, str]:
     return text[: match.end()], text[match.end() :]
 
 
+def redistill(
+    knowledge_dir: Path | str,
+    prefix: str = "",
+    *,
+    dry_run: bool = False,
+    settings: Settings | None = None,
+    client: Any | None = None,
+) -> PrepReport:
+    """Replace the distillation of every ``sessions/**/*.md`` whose path starts with ``prefix``.
+
+    ``prefix`` is matched against the path below ``knowledge_dir`` (for
+    example ``sessions/cork-gathering/``).  Everything between the ``# Title``
+    line and the ``## Transcript`` line is replaced by a fresh distillation;
+    front matter, title line and transcript stay byte for byte as they were.  A
+    file without those lines or without a distillation is reported as
+    ``failed`` and left untouched.  A dry run checks the structure but neither
+    calls the model nor writes anything.
+    """
+    knowledge = Path(knowledge_dir)
+    report = PrepReport(dry_run=dry_run)
+    sessions = knowledge / SESSIONS_DIR
+    if not sessions.is_dir():
+        return report
+    paths = [
+        path
+        for path in sorted(sessions.rglob("*.md"))
+        if path.is_file() and path.relative_to(knowledge).as_posix().startswith(prefix)
+    ]
+    if not paths:
+        return report
+
+    settings = settings or get_settings()
+    owned_client = None
+    if not dry_run and client is None:
+        owned_client = httpx.Client(timeout=DISTILL_TIMEOUT_S)
+        client = owned_client
+    try:
+        for path in paths:
+            entry = FileReport(
+                original=path.relative_to(knowledge).as_posix(), action=ACTION_REDISTILLED
+            )
+            report.files.append(entry)
+            try:
+                text = path.read_bytes().decode("utf-8")
+                front, body = _split_front_matter(text)
+                title_match = _H1_LINE.search(body)
+                if title_match is None:
+                    entry.action, entry.error = ACTION_FAILED, "no '# Title' line"
+                    continue
+                transcript_match = _TRANSCRIPT_LINE.search(body, title_match.end())
+                if transcript_match is None:
+                    entry.action, entry.error = ACTION_FAILED, "no '## Transcript' line"
+                    continue
+                transcript = body[transcript_match.end() :].strip()
+                entry.title = title_match.group(1).strip()
+                entry.words = len(transcript.split())
+                if dry_run:
+                    continue
+                distilled = distill_long(
+                    transcript,
+                    entry.title,
+                    client,
+                    api_key=settings.openrouter_api_key,
+                    model=settings.distill_model or settings.llm_model,
+                    section_words=settings.distill_section_words,
+                    concurrency=settings.distill_concurrency,
+                    cache_dir=Path(settings.data_dir) / DISTILL_CACHE_DIR,
+                )
+                if not distilled or not distilled.strip():
+                    entry.action, entry.error = ACTION_FAILED, "no distillation"
+                    continue
+                new_body = (
+                    f"{body[: title_match.end()]}\n\n{distilled.strip()}\n\n"
+                    f"{body[transcript_match.start() :]}"
+                )
+                _write_atomic(path, front + new_body)
+                entry.distilled = True
+            except Exception as exc:
+                logger.warning("could not redistil %s", path, exc_info=True)
+                entry.action = ACTION_FAILED
+                entry.error = str(exc) or type(exc).__name__
+    finally:
+        if owned_client is not None:
+            owned_client.close()
+    return report
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` via a temp file in the same folder and a rename."""
+    temp = path.with_name(f".{path.name}.tmp")
+    try:
+        temp.write_bytes(text.encode("utf-8"))
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 # ------------------------------------------------------------------------ CLI
 
 
@@ -901,6 +1078,8 @@ def format_report(report: PrepReport) -> list[str]:
     )
     if report.already_imported:
         summary += f", {report.already_imported} already imported"
+    if report.redistilled:
+        summary += f", {report.redistilled} redistilled"
     if report.failed:
         summary += f", {report.failed} failed"
     lines.append(f"{summary} — dry run, nothing written" if report.dry_run else summary)
@@ -937,6 +1116,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="distil every sessions/**/*.md that has no '## Summary' yet",
     )
+    parser.add_argument(
+        "--redistill",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PREFIX",
+        help="replace the distillation of every sessions/**/*.md (only those whose path below "
+        "the knowledge dir starts with PREFIX, e.g. sessions/cork-gathering/); front matter "
+        "and transcript stay untouched",
+    )
     parser.add_argument("--dry-run", action="store_true", help="report only, write nothing")
     parser.add_argument(
         "--knowledge-dir", type=Path, default=None, help="override settings.knowledge_dir"
@@ -967,7 +1156,7 @@ def main(argv: list[str] | None = None) -> int:
                 settings=settings,
             )
         )
-    elif not args.distill_missing:
+    elif not args.distill_missing and args.redistill is None:
         reports.append(
             prep_run(
                 knowledge_dir,
@@ -991,6 +1180,10 @@ def main(argv: list[str] | None = None) -> int:
             )
     if args.distill_missing:
         reports.append(distill_missing(knowledge_dir, dry_run=args.dry_run, settings=settings))
+    if args.redistill is not None:
+        reports.append(
+            redistill(knowledge_dir, args.redistill, dry_run=args.dry_run, settings=settings)
+        )
     for report in reports:
         for line in format_report(report):
             print(line)

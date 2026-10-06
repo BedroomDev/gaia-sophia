@@ -182,6 +182,27 @@ class ChromaStore:
         self._collection.delete(ids=list(existing))
         self.revision += 1
 
+    def dimension(self) -> int | None:
+        """Length of the stored embeddings, or ``None`` while the collection is empty."""
+        result = self._collection.get(limit=1, include=["embeddings"])
+        embeddings = result.get("embeddings")
+        if embeddings is None or len(embeddings) == 0:
+            return None
+        first = embeddings[0]
+        if first is None:
+            return None
+        return len(first)
+
+    def recreate(self) -> None:
+        """Drop the collection and open it afresh (e.g. for a new embedding dimension).
+
+        Other :class:`ChromaStore` instances on the same collection keep their
+        old handle; restart processes that hold one.
+        """
+        self._client.delete_collection(self.collection_name)
+        self._collection = self._open(self.collection_name)
+        self.revision += 1
+
     def count(self) -> int:
         """Return the number of stored chunks."""
         return int(self._collection.count())

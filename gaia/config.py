@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     # rag
     embedder: str = "hash"  # hash|openai|local
     local_embedding_model: str = "paraphrase-multilingual-MiniLM-L12-v2"
+    local_max_seq_length: int = 0  # 0 = model default
     # Use the locally cached embedding model without contacting HuggingFace.
     # Keep true for the dome (works fully offline); set false only to fetch a new model.
     hf_offline: bool = True
@@ -135,8 +136,8 @@ class Settings(BaseSettings):
     conversations_searchable: bool = False
 
     # ingest
-    chunk_max_words: int = 400
-    chunk_overlap_words: int = 60
+    chunk_max_words: int = 250
+    chunk_overlap_words: int = 40
     embed_batch_size: int = 64
 
     # distillation and overview

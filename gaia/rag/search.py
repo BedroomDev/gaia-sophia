@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from datetime import UTC, date, datetime
@@ -89,6 +90,13 @@ class KnowledgeSearch:
     (reciprocal rank fusion, times a recency bonus). The index is built in a
     worker thread and rebuilt whenever ``store.revision`` moves; until it is
     ready the search stays purely vector based and never waits for it.
+    ``store.revision`` only counts writes through this very store object, so
+    the chunk count (``store.count()``, read at most every
+    ``external_check_s`` seconds) is part of the index state too: a
+    ``gaia-ingest`` in another process triggers a rebuild within that
+    interval. Limit: an outside change that leaves the chunk count exactly as
+    it was (e.g. a file re-ingested into the same number of chunks) goes
+    unnoticed until a restart or ``invalidate()``.
     Visitor conversations are left out unless ``include_conversations`` is
     asked for (then ``conversation_store`` is fused in as another list).
     """
@@ -106,6 +114,7 @@ class KnowledgeSearch:
         recency_halflife_days: float = 365.0,
         conversation_store: ChromaStore | None = None,
         clock: Callable[[], datetime] | None = None,
+        external_check_s: float = 30.0,
     ) -> None:
         self.store = store
         self.embedder = embedder
@@ -122,9 +131,14 @@ class KnowledgeSearch:
         self._lexical: LexicalIndex | None = None
         self._lexical_meta: dict[str, tuple[str, str, dict[str, Any]]] = {}
         self._lexical_task: asyncio.Task[None] | None = None
-        self._lexical_built: tuple[int, int] | None = None
-        self._lexical_failed: tuple[int, int] | None = None
+        self._lexical_built: tuple[int, int, int] | None = None
+        self._lexical_failed: tuple[int, int, int] | None = None
         self._generation = 0
+        # Writes by other processes / store objects, seen via the chunk count.
+        self.external_check_s = external_check_s
+        self._monotonic: Callable[[], float] = time.monotonic
+        self._external_count = 0
+        self._external_checked: float | None = None
 
     async def search(
         self,
@@ -344,8 +358,29 @@ class KnowledgeSearch:
 
     # -- lexical index lifecycle -------------------------------------------
 
-    def _lexical_state(self) -> tuple[int, int]:
-        return int(getattr(self.store, "revision", 0) or 0), self._generation
+    def _lexical_state(self) -> tuple[int, int, int]:
+        return (
+            int(getattr(self.store, "revision", 0) or 0),
+            self._generation,
+            self._external_count,
+        )
+
+    def _refresh_external_count(self) -> None:
+        """Re-read ``store.count()`` once ``external_check_s`` has passed; never raises."""
+        now = self._monotonic()
+        if (
+            self._external_checked is not None
+            and now - self._external_checked < self.external_check_s
+        ):
+            return
+        self._external_checked = now
+        counter = getattr(self.store, "count", None)
+        if not callable(counter):
+            return
+        try:
+            self._external_count = int(counter())
+        except Exception:
+            logger.debug("chunk count unavailable — keeping the last one", exc_info=True)
 
     def _ensure_lexical(self) -> asyncio.Task[None] | None:
         """Start a background (re)build when the index is missing or stale."""
@@ -353,6 +388,7 @@ class KnowledgeSearch:
             return None
         if self._lexical_task is not None and not self._lexical_task.done():
             return self._lexical_task
+        self._refresh_external_count()
         state = self._lexical_state()
         if state in (self._lexical_built, self._lexical_failed):
             return None
@@ -360,7 +396,7 @@ class KnowledgeSearch:
         self._lexical_task = task
         return task
 
-    async def _rebuild_lexical(self, state: tuple[int, int]) -> None:
+    async def _rebuild_lexical(self, state: tuple[int, int, int]) -> None:
         try:
             index, metas = await asyncio.to_thread(self._build_lexical)
         except Exception:

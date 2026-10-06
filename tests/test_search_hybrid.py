@@ -322,6 +322,89 @@ async def test_index_is_rebuilt_after_a_write(filled: tuple[ChromaStore, HashEmb
     assert await search.search("obsidian mirror", k=5) == []
 
 
+async def test_a_write_by_another_store_triggers_a_rebuild(
+    filled: tuple[ChromaStore, HashEmbedder], tmp_path: Path
+) -> None:
+    store, embedder = filled
+    search = _hybrid(store, embedder, min_similarity=0.99, external_check_s=0)
+    await _ready(search)
+    assert await search.search("obsidian mirror", k=5) == []
+
+    # Another process (here: another store object) writes; our revision stays put.
+    revision = store.revision
+    other = ChromaStore(tmp_path / "chroma")
+    await _fill(other, embedder, [_chunk("new.md", "An obsidian mirror held the moonlight.")])
+    assert store.revision == revision
+
+    assert await search.search("obsidian mirror", k=5) == []  # stale index, rebuild starts
+    assert search._lexical_task is not None
+    await search._lexical_task
+    hits = await search.search("obsidian mirror", k=5)
+    assert [hit.source for hit in hits] == ["new.md"]
+
+
+class _CountingStore:
+    """The real store, except that ``count()`` (as seen by the search) is logged."""
+
+    def __init__(self, store: ChromaStore, *, fail: bool = False) -> None:
+        self._store = store
+        self.fail = fail
+        self.calls = 0
+
+    def count(self) -> int:
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("count failed")
+        return self._store.count()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+
+async def test_the_chunk_count_is_read_at_most_every_interval(
+    filled: tuple[ChromaStore, HashEmbedder],
+) -> None:
+    store, embedder = filled
+    counting = _CountingStore(store)
+    search = _hybrid(counting, embedder)  # type: ignore[arg-type]
+    now = [1000.0]
+    search._monotonic = lambda: now[0]
+    await _ready(search)
+    assert counting.calls == 1
+
+    now[0] += 10.0
+    await search.search("ember")
+    now[0] += 19.0
+    await search.search("ember")
+    assert counting.calls == 1  # still within the 30 s
+
+    now[0] += 2.0
+    await search.search("ember")
+    assert counting.calls == 2
+
+    # Plain vector search never counts.
+    plain = KnowledgeSearch(counting, embedder)  # type: ignore[arg-type]
+    plain._monotonic = lambda: now[0]
+    await plain.search("ember")
+    assert counting.calls == 2
+
+
+async def test_a_failing_count_keeps_the_index(
+    filled: tuple[ChromaStore, HashEmbedder],
+) -> None:
+    store, embedder = filled
+    counting = _CountingStore(store)
+    search = _hybrid(counting, embedder, external_check_s=0)  # type: ignore[arg-type]
+    await _ready(search)
+    first = search._lexical
+
+    counting.fail = True
+    assert await search.search("ember quartz", k=3)
+    assert counting.calls == 2
+    assert search._lexical is first
+    assert search._lexical_task is not None and search._lexical_task.done()
+
+
 async def test_invalidate_forces_a_rebuild(filled: tuple[ChromaStore, HashEmbedder]) -> None:
     store, embedder = filled
     search = _hybrid(store, embedder)

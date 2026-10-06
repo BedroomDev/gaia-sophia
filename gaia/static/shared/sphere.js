@@ -23,6 +23,11 @@ function darken(color, factor) {
   return 'rgb(' + rgb.map((v) => Math.round(Math.min(255, v * factor))).join(',') + ')';
 }
 
+/** A string the browser accepts as a CSS colour (anything goes where CSS.supports is missing). */
+function validColor(c) {
+  return typeof c === 'string' && (typeof CSS === 'undefined' || !CSS.supports || CSS.supports('color', c));
+}
+
 /** A 0..1 number (numeric strings too), or the fallback when missing or not finite. */
 function unit(v, fallback) {
   if (v == null || v === '') return fallback;
@@ -54,18 +59,24 @@ export function createSphere(root) {
   let breathBpm = 48; // drives the ambient glow between beats
   let breathPhase = 0;
   let lastFrame = performance.now();
+  let fadeS = FADE_DEFAULT_S;
+  let fadeUntil = 0; // performance.now() time until which the CSS fade may still be running
+  let settle = true; // read the computed style once more after a paint
+  let glowColor = '#2E8B57';
+  let glowLevel = 0.7;
 
   /** How long the next colour/brightness change takes to fade in (transition_s). */
   function setFade(seconds) {
     const s = Number(seconds);
     const fade = seconds == null || !isFinite(s) ? FADE_DEFAULT_S : Math.max(0, Math.min(FADE_MAX_S, s));
+    fadeS = fade;
     surface.style.setProperty('--sphere-fade', fade + 's');
   }
 
   /** The full sphere state: colours, effect, tempo and brightness — CSS does the drawing. */
   function paint(sphere) {
-    if (!sphere || !sphere.color) return null;
-    const outer = sphere.color2 || darken(sphere.color, 0.35);
+    if (!sphere || !validColor(sphere.color)) return null;
+    const outer = validColor(sphere.color2) ? sphere.color2 : darken(sphere.color, 0.35);
     const effect = EFFECTS.includes(sphere.effect) ? sphere.effect : 'solid';
     const level = unit(sphere.brightness, 0.7);
     surface.style.setProperty('--sphere-c1', sphere.color);
@@ -74,6 +85,8 @@ export function createSphere(root) {
     surface.style.setProperty('--sphere-speed', String(unit(sphere.speed, 0.5)));
     surface.dataset.effect = effect;
     el.dataset.color = sphere.color;
+    fadeUntil = performance.now() + fadeS * 1000 + 100;
+    settle = true;
     return { effect, level };
   }
 
@@ -100,10 +113,16 @@ export function createSphere(root) {
     breathPhase = (breathPhase + dt * (breathBpm / 240)) % 1;
     const wave = (Math.sin(breathPhase * Math.PI * 2) + 1) / 2;
     // Follow the colour and brightness mid-fade; the default brightness (0.7) keeps the old glow.
-    const computed = getComputedStyle(surface);
-    const color = computed.getPropertyValue('--sphere-c1').trim() || el.dataset.color || '#2E8B57';
-    const level = parseFloat(computed.getPropertyValue('--sphere-level'));
-    const gain = 0.25 + (isNaN(level) ? 0.7 : level) * 1.07;
+    // The computed style is only read while a fade can still be running (plus once after it).
+    if (now <= fadeUntil || settle) {
+      const computed = getComputedStyle(surface);
+      glowColor = computed.getPropertyValue('--sphere-c1').trim() || el.dataset.color || '#2E8B57';
+      const level = parseFloat(computed.getPropertyValue('--sphere-level'));
+      glowLevel = isNaN(level) ? 0.7 : level;
+      if (now > fadeUntil) settle = false;
+    }
+    const color = glowColor;
+    const gain = 0.25 + glowLevel * 1.07;
     el.style.boxShadow =
       '0 0 ' + ((34 + wave * 62) * gain).toFixed(0) + 'px ' + ((2 + wave * 16) * gain).toFixed(0) + 'px ' +
       darken(color, Math.min(1, (0.28 + wave * 0.42) * gain));

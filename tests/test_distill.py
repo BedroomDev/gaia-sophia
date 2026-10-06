@@ -155,3 +155,122 @@ def test_chat_never_raises() -> None:
 def test_unusable_answer_gives_none() -> None:
     out = distill_long(SOURCE, "T", _client(lambda r: _reply("just prose")), api_key="k", model="m")
     assert out is None
+
+
+NEW_ANSWER = ANSWER.split("## People and places")[0] + "## People\nAnna, Ben\n\n## Places\nCork\n"
+
+
+def _map_handler(prompts: list[str], *, fail_reduce: bool = False):
+    import json
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        prompt = json.loads(request.content)["messages"][-1]["content"]
+        prompts.append(prompt)
+        if "of a long spoken transcript" in prompt and "section " in prompt:
+            return _reply("Note: n\nThemes: t\nQuotes:\n- part1 filler\nPeople: p\nPlaces: q")
+        if fail_reduce:
+            return httpx.Response(400, json={"error": "bad"})
+        return _reply(NEW_ANSWER.replace("We gathered around the fire", "part2 filler"))
+
+    return handler
+
+
+def _run_long(handler, cache_dir):
+    return distill_long(
+        _long_source(),
+        "T",
+        _client(handler),
+        api_key="k",
+        model="m",
+        section_words=22,
+        single_max_words=10,
+        concurrency=2,
+        cache_dir=cache_dir,
+    )
+
+
+def _map_count(prompts: list[str]) -> int:
+    return len([p for p in prompts if "of a long spoken transcript" in p and "section " in p])
+
+
+def test_second_run_uses_the_section_cache(tmp_path) -> None:
+    first: list[str] = []
+    assert _run_long(_map_handler(first), tmp_path / "distill") is not None
+    assert _map_count(first) == 4
+    second: list[str] = []
+    assert _run_long(_map_handler(second), tmp_path / "distill") is not None
+    assert _map_count(second) == 0
+    assert len(second) == 1  # only the reduce call
+
+
+def test_aborted_run_keeps_the_notes(tmp_path) -> None:
+    cache = tmp_path / "distill"
+    prompts: list[str] = []
+    assert _run_long(_map_handler(prompts, fail_reduce=True), cache) is None
+    assert len(list(cache.glob("*.txt"))) == 4
+    assert not list(cache.glob("*.tmp"))
+    again: list[str] = []
+    assert _run_long(_map_handler(again), cache) is not None
+    assert _map_count(again) == 0
+
+
+def test_cache_dir_as_string_and_unwritable_cache(tmp_path) -> None:
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    prompts: list[str] = []
+    out = _run_long(_map_handler(prompts), str(blocker / "sub"))  # cannot be created
+    assert out is not None and _map_count(prompts) == 4
+
+
+def test_new_format_has_five_sections() -> None:
+    out = distill_long(SOURCE, "T", _client(lambda r: _reply(NEW_ANSWER)), api_key="k", model="m")
+    assert out is not None
+    heads = [line for line in out.splitlines() if line.startswith("## ")]
+    assert heads == ["## Summary", "## Themes", "## Key statements", "## People", "## Places"]
+    assert "Anna, Ben" in out and "Cork" in out
+    assert "People and places" not in out
+
+
+def test_empty_places_still_gets_both_headings() -> None:
+    answer = NEW_ANSWER.replace("Cork", "")
+    out = distill_long(SOURCE, "T", _client(lambda r: _reply(answer)), api_key="k", model="m")
+    assert out is not None and "## People\nAnna, Ben" in out and out.rstrip().endswith("## Places")
+
+
+def test_people_and_summary_rules_are_in_the_prompts() -> None:
+    from gaia.rag import distill
+
+    for prompt in (distill.FINAL_FORMAT, distill.MAP_PROMPT, distill.GROUP_PROMPT):
+        assert "only the people taking part in the gathering" in prompt
+        assert "historical, religious or public figures" in prompt
+        assert "When in doubt, leave a name out" in prompt
+    assert "in the past tense" in distill.FINAL_FORMAT
+    assert '"this transcript"' in distill.FINAL_FORMAT
+
+
+def test_assemble_cleans_the_people_line() -> None:
+    from gaia.rag.distill import _assemble
+
+    answer = NEW_ANSWER.replace(
+        "Anna, Ben", "Greta (Thunberg implied), Anna, greta, , Ben [host], anna"
+    )
+    out = _assemble(answer, SOURCE)
+    assert out is not None
+    assert "## People\nGreta, Anna, Ben\n" in out
+
+
+def test_map_cache_version_2_ignores_old_notes(tmp_path) -> None:
+    import hashlib
+
+    from gaia.rag import distill
+
+    assert distill.MAP_CACHE_VERSION == "2"
+    cache = tmp_path / "distill"
+    cache.mkdir()
+    sections = distill.split_sections(_long_source(), 22)
+    for i, section in enumerate(sections):
+        raw = f"1|m|T|{i + 1}/{len(sections)}\n{section}"
+        (cache / f"{hashlib.sha256(raw.encode()).hexdigest()}.txt").write_text("old note")
+    prompts: list[str] = []
+    assert _run_long(_map_handler(prompts), cache) is not None
+    assert _map_count(prompts) == 4

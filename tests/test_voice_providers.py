@@ -10,7 +10,6 @@ from __future__ import annotations
 import io
 import json
 import math
-import os
 import stat
 import tempfile
 import wave
@@ -431,10 +430,12 @@ def test_say_without_say_is_refused_at_construction(monkeypatch: pytest.MonkeyPa
     assert MacSayTTS.available() is False
 
 
-async def test_say_leaves_no_temporary_files_behind(fake_say: Path) -> None:
+async def test_say_leaves_no_temporary_files_behind(
+    fake_say: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The directory it renders into is removed once the bytes are read out."""
-    temp = Path(tempfile.gettempdir())
-    before = set(os.listdir(temp))
-    await MacSayTTS(command=str(fake_say)).synth("hello")
-    left = {name for name in set(os.listdir(temp)) - before if name.startswith("gaia-say-")}
-    assert not left
+    own = tmp_path / "tmp"
+    own.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(own))
+    assert await MacSayTTS(command=str(fake_say)).synth("hello") == b"FORM-AIFF"
+    assert not list(own.iterdir())

@@ -102,12 +102,19 @@ class OpenAIEmbedder:
 
 
 class LocalEmbedder:
-    """Embeddings via ``sentence-transformers`` (optional extra ``local``)."""
+    """Embeddings via ``sentence-transformers`` (optional extra ``local``).
 
-    def __init__(self, model_name: str = "all-MiniLM-L6-v2", dim: int = 384) -> None:
+    ``max_seq_length`` caps how many tokens of a text the model reads; ``0``
+    keeps the model's own default (128 for the MiniLM models).
+    """
+
+    def __init__(
+        self, model_name: str = "all-MiniLM-L6-v2", dim: int = 384, max_seq_length: int = 0
+    ) -> None:
         self.model_name = model_name
         self.name = f"local:{model_name}"
         self.dim = dim
+        self.max_seq_length = max(0, int(max_seq_length or 0))
         self._model: Any = None
 
     def _load(self) -> Any:
@@ -115,8 +122,12 @@ class LocalEmbedder:
             from sentence_transformers import SentenceTransformer
 
             logger.info("loading sentence-transformers model %s", self.model_name)
-            self._model = SentenceTransformer(self.model_name)
-            self.dim = int(self._model.get_sentence_embedding_dimension())
+            model = SentenceTransformer(self.model_name)
+            if self.max_seq_length > 0:
+                model.max_seq_length = self.max_seq_length
+                logger.info("max_seq_length set to %d", self.max_seq_length)
+            self._model = model
+            self.dim = int(model.get_sentence_embedding_dimension())
         return self._model
 
     def _encode(self, texts: Sequence[str]) -> list[list[float]]:
@@ -140,7 +151,10 @@ def build_embedder(settings: Settings) -> Embedder:
             return HashEmbedder()
         return OpenAIEmbedder(settings.openai_api_key, settings.embedding_model)
     if kind == "local":
-        return LocalEmbedder(settings.local_embedding_model)
+        return LocalEmbedder(
+            settings.local_embedding_model,
+            max_seq_length=getattr(settings, "local_max_seq_length", 0) or 0,
+        )
     if kind != "hash":
         logger.warning("unknown embedder %r — falling back to hash", settings.embedder)
     return HashEmbedder()

@@ -14,7 +14,7 @@ from gaia.config import Settings
 from gaia.rag import build_from_settings
 from gaia.rag import ingest as ingest_module
 from gaia.rag.embedder import HashEmbedder
-from gaia.rag.ingest import Ingestor, file_digest, incremental_ingest
+from gaia.rag.ingest import Ingestor, incremental_ingest
 from gaia.rag.search import KnowledgeSearch
 from gaia.rag.store import CONVERSATIONS_COLLECTION, ChromaStore
 
@@ -211,7 +211,8 @@ async def test_the_digest_includes_the_index_version(
     await ingestor.ingest()
     manifest = json.loads(ingestor.manifest_path.read_text(encoding="utf-8"))
     raw = (knowledge / "sessions" / "up-games" / "fire.md").read_bytes()
-    assert manifest["sessions/up-games/fire.md"] == file_digest(raw)
+    source = "sessions/up-games/fire.md"
+    assert manifest[source] == ingestor.digest(raw, source)
 
     monkeypatch.setattr(ingest_module, "INDEX_VERSION", "999")
     report = await ingestor.ingest()

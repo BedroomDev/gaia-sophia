@@ -265,3 +265,26 @@ def test_mixed_section_with_one_overlong_line_stays_in_order() -> None:
     assert chunks[-1].meta["chunk_speakers"] == "Phil Lane, Mira"
     assert chunks[-1].meta["t_start"] == 600.0
     assert all(len(c.text.split()) <= 200 + 25 for c in chunks)
+
+
+def test_defaults_fill_only_missing_or_empty_front_matter() -> None:
+    text = "---\ntitle: Own Title\nevent: ''\nlocation: Forest\nspeakers: []\n---\n\n" + (
+        "# Heading\n\nBody text long enough to count here."
+    )
+    defaults = {
+        "title": "Folder Title",
+        "event": "up-games",
+        "location": "Lake",
+        "speakers": ["Mira"],
+        "language": "en",
+    }
+    chunk = chunk_text(text, source="sessions/up-games/a.md", defaults=defaults)[0]
+    assert chunk.title == "Own Title"
+    assert chunk.meta["event"] == "up-games"
+    assert chunk.meta["location"] == "Forest"
+    assert chunk.meta["speakers"] == ["Mira"]
+    assert chunk.meta["language"] == "en"
+    assert "title" not in chunk.meta or chunk.meta["title"] == "Own Title"
+
+    bare = chunk_text("Body text long enough to count.", source="x/plain.md", defaults=defaults)
+    assert bare[0].title == "plain"
