@@ -1,0 +1,14 @@
+description: A calm resting state — soft green breathing light.
+tags:
+- calm
+- rest
+- default
+sphere:
+  color: '#2E8B57'
+  effect: breathe
+  brightness: 0.4
+  speed: 0.2
+projection:
+  cue: idle
+  intensity: 0.6
+  params: {}

@@ -1,0 +1,16 @@
+description: Green stillness — grounding, growth, breath.
+tags:
+- earth
+- element
+- grounding
+- nature
+sphere:
+  color: '#228B22'
+  color2: '#9ACD32'
+  effect: breathe
+  brightness: 0.6
+  speed: 0.25
+projection:
+  cue: forest
+  intensity: 0.85
+  params: {}

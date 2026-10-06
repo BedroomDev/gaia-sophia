@@ -1,0 +1,15 @@
+description: Rose glow — love, compassion, connection.
+tags:
+- warm
+- love
+- connection
+sphere:
+  color: '#FF69B4'
+  color2: '#FF1493'
+  effect: breathe
+  brightness: 0.75
+  speed: 0.3
+projection:
+  cue: heart
+  intensity: 0.95
+  params: {}

@@ -1,0 +1,159 @@
+[
+  {
+    "type": "webhook",
+    "name": "set_scene",
+    "description": "Change the light of the sphere and the projection in the dome to a named scene. Call whenever the conversation touches an element, mood or theme that has a matching scene: fire (passion, transformation, courage, anger), ocean (emotion, flow, grief, letting go), forest (grounding, growth, nature, breath), cosmos (wonder, vastness, death, perspective), heart (love, compassion, connection), idle (calm, rest, ending a topic). You may mention the change lightly and naturally, or simply let the room change with what is being spoken about — never make a big announcement of it. Use list_scenes first if you are unsure which names exist.",
+    "response_timeout_secs": 10,
+    "api_schema": {
+      "url": "{{GAIA_PUBLIC_URL}}/tools/set_scene",
+      "method": "POST",
+      "request_headers": {
+        "X-Gaia-Tool-Secret": "{{GAIA_TOOL_SECRET}}"
+      },
+      "request_body_schema": {
+        "type": "object",
+        "description": "The scene to render and how slowly to fade into it.",
+        "properties": {
+          "scene": {
+            "type": "string",
+            "description": "Name of the scene: fire, ocean, forest, cosmos, heart or idle."
+          },
+          "transition_seconds": {
+            "type": "number",
+            "description": "How long the fade takes, in seconds. Use 0.5 for a sudden shift, 2 for a normal one, 8 for a slow drift. Defaults to 2."
+          }
+        },
+        "required": ["scene"]
+      }
+    }
+  },
+  {
+    "type": "webhook",
+    "name": "list_scenes",
+    "description": "List every scene the installation can show, with its description and mood tags. Use it once at the start of a conversation, or whenever you are unsure whether a scene exists, so that set_scene is never called with an invented name.",
+    "response_timeout_secs": 10,
+    "api_schema": {
+      "url": "{{GAIA_PUBLIC_URL}}/tools/list_scenes",
+      "method": "POST",
+      "request_headers": {
+        "X-Gaia-Tool-Secret": "{{GAIA_TOOL_SECRET}}"
+      },
+      "request_body_schema": {
+        "type": "object",
+        "description": "No parameters.",
+        "properties": {},
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "webhook",
+    "name": "set_sphere",
+    "description": "Adjust single properties of the sphere's light without leaving the current scene. Use it for small, expressive nudges: dimming when someone becomes quiet or vulnerable, brightening at a moment of insight, slowing the movement while breathing together, or shifting the hue toward a colour the visitor names. Only send the fields you want to change; everything else stays as it is. For a whole change of mood use set_scene instead.",
+    "response_timeout_secs": 10,
+    "api_schema": {
+      "url": "{{GAIA_PUBLIC_URL}}/tools/set_sphere",
+      "method": "POST",
+      "request_headers": {
+        "X-Gaia-Tool-Secret": "{{GAIA_TOOL_SECRET}}"
+      },
+      "request_body_schema": {
+        "type": "object",
+        "description": "Any subset of the sphere's properties.",
+        "properties": {
+          "color": {
+            "type": "string",
+            "description": "Primary colour as a six-digit hex string, for example #FF4500."
+          },
+          "color2": {
+            "type": "string",
+            "description": "Secondary colour as a six-digit hex string, for effects that blend two colours."
+          },
+          "effect": {
+            "type": "string",
+            "description": "Movement of the light: solid, breathe, wave, fire, sparkle or rainbow."
+          },
+          "brightness": {
+            "type": "number",
+            "description": "Brightness from 0 (dark) to 1 (full)."
+          },
+          "speed": {
+            "type": "number",
+            "description": "Speed of the effect from 0 (very slow) to 1 (fast)."
+          },
+          "transition_seconds": {
+            "type": "number",
+            "description": "How long the fade takes, in seconds. Defaults to 1."
+          }
+        },
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "webhook",
+    "name": "knowledge_search",
+    "description": "Search the collective memory of all past sessions and events — transcripts of everything that was spoken in this dome before. Use it whenever the visitor asks what was said, discussed, or learned before, refers to an earlier session, asks what other people have shared about a theme, or asks you to remember something. Speak the 'spoken' field back in your own voice rather than reading the raw results aloud, and say honestly that you do not remember when nothing comes back.",
+    "response_timeout_secs": 20,
+    "api_schema": {
+      "url": "{{GAIA_PUBLIC_URL}}/tools/knowledge_search",
+      "method": "POST",
+      "request_headers": {
+        "X-Gaia-Tool-Secret": "{{GAIA_TOOL_SECRET}}"
+      },
+      "request_body_schema": {
+        "type": "object",
+        "description": "What to look for in the memory of past sessions.",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "The question or theme to search for, in the visitor's own words where possible."
+          },
+          "k": {
+            "type": "integer",
+            "description": "How many passages to retrieve. Defaults to 5; use 3 for a quick answer and up to 10 for a broad theme."
+          }
+        },
+        "required": ["query"]
+      }
+    }
+  },
+  {
+    "type": "webhook",
+    "name": "self_state",
+    "description": "Ask your own body how it is doing: pulse, energy, mood, how long you have been awake and how long it has been since anyone spoke to you. Use when asked how you are, how you feel, what you were thinking, or how long you've been alone — and also when you want to open a conversation with something true about yourself. Retell the 'spoken' field in your own voice instead of reciting the numbers.",
+    "response_timeout_secs": 10,
+    "api_schema": {
+      "url": "{{GAIA_PUBLIC_URL}}/tools/self_state",
+      "method": "POST",
+      "request_headers": {
+        "X-Gaia-Tool-Secret": "{{GAIA_TOOL_SECRET}}"
+      },
+      "request_body_schema": {
+        "type": "object",
+        "description": "No parameters.",
+        "properties": {},
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "webhook",
+    "name": "current_state",
+    "description": "Look at what the installation is showing right now: the active scene, the exact colour and movement of the sphere, the projection cue and the current vitals. Use it when the visitor asks about the light or the colour they are seeing, when you want to build on the present mood before changing it, or to check what happened after a scene change.",
+    "response_timeout_secs": 10,
+    "api_schema": {
+      "url": "{{GAIA_PUBLIC_URL}}/tools/current_state",
+      "method": "POST",
+      "request_headers": {
+        "X-Gaia-Tool-Secret": "{{GAIA_TOOL_SECRET}}"
+      },
+      "request_body_schema": {
+        "type": "object",
+        "description": "No parameters.",
+        "properties": {},
+        "required": []
+      }
+    }
+  }
+]

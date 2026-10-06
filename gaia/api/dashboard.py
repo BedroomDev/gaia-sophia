@@ -1,0 +1,92 @@
+"""The live dashboard — a human window into Gaia's inner life.
+
+The page itself is plain HTML/CSS/JS shipped inside the package: no build step,
+no CDN, so a tablet in the tent can open it on the local network and a developer
+can watch the heartbeat without any hardware attached.
+
+Everything the page needs at runtime it already has: ``/health`` for the current
+scene, ``/heartbeat/stream`` for the live events and ``/dashboard/config`` here
+for the scene buttons. Only *changing* something (``/tools/set_scene``) asks for
+the tool secret, which the page collects once and keeps in ``localStorage``.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, FastAPI, HTTPException, Request, status
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from gaia.api import state as app_state
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["dashboard"])
+
+#: Package directory the static assets are served from.
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+INDEX_FILE = STATIC_DIR / "dashboard" / "index.html"
+
+#: The dashboard is a live view; a cached copy is always the wrong one.
+NO_CACHE = {"Cache-Control": "no-store, max-age=0"}
+
+
+class LiveStaticFiles(StaticFiles):
+    """Static assets that a browser is never allowed to reuse on its own.
+
+    ``StaticFiles`` sends an ``ETag`` and a ``Last-Modified`` but no
+    ``Cache-Control``, which lets a browser treat the file as fresh for a while
+    without asking. The page itself is ``no-store``, so a tablet in the tent
+    reloaded it and kept running *yesterday's* script alongside it — the scene
+    still appeared in the event log while the panel it should have repainted
+    was wired up by a version of the file the browser had never fetched.
+    """
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers.update(NO_CACHE)
+        return response
+
+
+@router.get("/dashboard", include_in_schema=False)
+async def dashboard() -> FileResponse:
+    """Serve the dashboard page."""
+    if not INDEX_FILE.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Dashboard page is not installed",
+        )
+    return FileResponse(INDEX_FILE, media_type="text/html", headers=NO_CACHE)
+
+
+@router.get("/dashboard/config")
+async def dashboard_config(request: Request) -> dict[str, Any]:
+    """The scenes the page may offer, and whether pressing them needs a secret.
+
+    Read-only and unauthenticated on purpose: knowing the scene names reveals
+    nothing, and the page has to render its buttons before anyone types a key.
+    """
+    registry = app_state.get(request, "registry")
+    scenes = registry.list() if registry else []
+    return {
+        "scenes": [
+            {"name": s.name, "description": s.description, "tags": list(s.tags)} for s in scenes
+        ],
+        "secret_required": True,
+    }
+
+
+def mount(app: FastAPI) -> None:
+    """Register the dashboard routes and serve ``/static`` from the package.
+
+    A missing static directory only costs the dashboard, so it is logged rather
+    than raised — the installation must still come up without it.
+    """
+    app.include_router(router)
+    if not STATIC_DIR.is_dir():
+        logger.warning("Static directory %s is missing, dashboard assets unavailable", STATIC_DIR)
+        return
+    app.mount("/static", LiveStaticFiles(directory=STATIC_DIR), name="static")

@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Gaia Sophia — live</title>
+  <link rel="stylesheet" href="/static/dashboard/dashboard.css">
+</head>
+<body>
+
+<header class="topbar">
+  <h1>Gaia Sophia</h1>
+  <div class="conn" id="conn" data-state="connecting"><span class="dot"></span><span id="conn-text">connecting…</span></div>
+</header>
+
+<main class="grid">
+
+  <section class="panel vitals" aria-label="Vital signs">
+    <h2>Vitals</h2>
+
+    <div class="metric">
+      <div class="metric-head"><span>Energy</span><span id="energy-value">–</span></div>
+      <div class="bar"><i id="energy-bar" style="width:0%"></i></div>
+    </div>
+
+    <div class="metric">
+      <div class="metric-head"><span>Attention</span><span id="attention-value">–</span></div>
+      <div class="bar"><i id="attention-bar" class="attention" style="width:0%"></i></div>
+    </div>
+
+    <dl class="facts">
+      <dt>Uptime</dt><dd id="uptime">–</dd>
+      <dt>Last visitor</dt><dd id="last-visitor">–</dd>
+      <dt>Beats</dt><dd id="beats">–</dd>
+    </dl>
+
+    <div class="badge" id="conversation" data-on="false">alone</div>
+  </section>
+
+  <section class="panel sphere-panel" aria-label="The sphere">
+    <div class="sphere-stage">
+      <div class="sphere" id="sphere"></div>
+    </div>
+    <div class="status" id="status" data-state="idle" hidden>
+      <p class="status-line">
+        <span class="status-dot"></span>
+        <span id="status-text">Listening</span>
+        <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      </p>
+      <p class="status-thinking" id="status-thinking" hidden></p>
+    </div>
+    <div class="readout">
+      <div class="bpm"><span id="bpm">–</span><small>bpm</small></div>
+      <div class="mood" id="mood">waiting</div>
+      <div class="phase" id="phase">–</div>
+    </div>
+  </section>
+
+  <section class="panel scenes" aria-label="Scenes">
+    <h2>Scene</h2>
+    <div class="current-scene">
+      <strong id="scene-name">–</strong>
+      <p id="scene-description">Waiting for the first breath.</p>
+    </div>
+
+    <div class="scene-grid" id="scene-grid"></div>
+
+    <form class="secret" id="secret-form" autocomplete="off">
+      <label for="secret">Tool secret</label>
+      <input type="password" id="secret" name="secret" placeholder="needed to change scenes">
+      <button type="submit">Save</button>
+    </form>
+    <p class="error" id="scene-error" hidden></p>
+
+    <div class="voice-control" id="voice-control" hidden>
+      <label class="switch-row" for="barge-toggle">
+        <span>Allow interruption
+          <small id="voice-state"></small>
+        </span>
+        <input type="checkbox" id="barge-toggle" role="switch">
+      </label>
+    </div>
+  </section>
+
+  <section class="panel log thoughts" aria-label="Thoughts">
+    <h2>Thoughts</h2>
+    <ul id="thoughts"><li class="empty">Nothing yet — Gaia thinks out loud every few minutes.</li></ul>
+  </section>
+
+  <section class="panel log events" aria-label="Events">
+    <h2>Events</h2>
+    <ul id="events"><li class="empty">No events yet.</li></ul>
+  </section>
+
+</main>
+
+<script src="/static/dashboard/dashboard.js"></script>
+</body>
+</html>

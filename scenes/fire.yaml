@@ -1,0 +1,16 @@
+description: Warm, flickering flame — passion, transformation, courage.
+tags:
+- warm
+- element
+- energy
+- transformation
+sphere:
+  color: '#FF4500'
+  color2: '#FFD700'
+  effect: fire
+  brightness: 0.9
+  speed: 0.8
+projection:
+  cue: fire
+  intensity: 1.0
+  params: {}

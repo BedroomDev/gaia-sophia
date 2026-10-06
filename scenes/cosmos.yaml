@@ -1,0 +1,15 @@
+description: Starfield sparkle — vastness, wonder, perspective.
+tags:
+- space
+- wonder
+- night
+sphere:
+  color: '#4B0082'
+  color2: '#FFFFFF'
+  effect: sparkle
+  brightness: 0.55
+  speed: 0.5
+projection:
+  cue: cosmos
+  intensity: 1.0
+  params: {}

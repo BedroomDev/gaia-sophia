@@ -1,0 +1,16 @@
+description: Deep blue waves — flow, emotion, letting go.
+tags:
+- cool
+- element
+- water
+- flow
+sphere:
+  color: '#0077BE'
+  color2: '#00CED1'
+  effect: wave
+  brightness: 0.7
+  speed: 0.35
+projection:
+  cue: ocean
+  intensity: 0.9
+  params: {}

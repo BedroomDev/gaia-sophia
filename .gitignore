@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Environments
+.venv/
+venv/
+.env
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Runtime data
+data/
+
+# macOS
+.DS_Store
+
+# Knowledge content stays local (third-party transcripts, visitor conversations)
+knowledge/raw/
+knowledge/sessions/
+knowledge/conversations/
