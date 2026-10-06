@@ -23,6 +23,7 @@ import asyncio
 import logging
 import shutil
 import tempfile
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -38,6 +39,14 @@ ELEVENLABS_TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech"
 OUTPUT_FORMAT = "pcm_16000"
 
 REQUEST_TIMEOUT_S = 30.0
+
+#: Host poked by :meth:`ElevenLabsTTS.warm` so the first real request skips the handshake.
+ELEVENLABS_HOST_URL = "https://api.elevenlabs.io/"
+
+WARM_TIMEOUT_S = 3.0
+
+#: How much of the previous sentence is sent along for prosody continuity.
+PREVIOUS_TEXT_CHARS = 300
 
 #: How long ``say`` may take to render one reply before we give up on it.
 SAY_TIMEOUT_S = 30.0
@@ -67,6 +76,18 @@ class TTS(Protocol):
 
     async def aclose(self) -> None:
         """Release whatever the synthesiser holds open."""
+
+
+@runtime_checkable
+class StreamingTTS(Protocol):
+    """A voice that can hand over audio while it is still being rendered."""
+
+    def stream(self, text: str, previous_text: str = "") -> AsyncIterator[bytes]:
+        """Speak ``text`` as a stream of audio chunks."""
+
+
+class TTSStreamError(RuntimeError):
+    """The streaming endpoint answered with something other than success."""
 
 
 class NoTTS:
@@ -174,7 +195,10 @@ class ElevenLabsTTS:
     def client(self) -> httpx.AsyncClient:
         """The HTTP client, created on first use unless one was handed in."""
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=REQUEST_TIMEOUT_S)
+            self._client = httpx.AsyncClient(
+                timeout=REQUEST_TIMEOUT_S,
+                limits=httpx.Limits(max_keepalive_connections=4, keepalive_expiry=120.0),
+            )
         return self._client
 
     async def synth(self, text: str) -> bytes:
@@ -202,6 +226,49 @@ class ElevenLabsTTS:
             logger.exception("ElevenLabs could not speak a line")
             return b""
         return response.content
+
+    async def stream(self, text: str, previous_text: str = "") -> AsyncIterator[bytes]:
+        """Synthesise ``text`` and yield raw PCM chunks as they arrive.
+
+        Errors are not swallowed here; the caller decides how to fall back.
+
+        Raises:
+            TTSStreamError: when the endpoint answers with a non-2xx status.
+        """
+        if not text.strip():
+            return
+        body: dict[str, object] = {
+            "text": text,
+            "model_id": self.model_id,
+            "voice_settings": {
+                "stability": self.stability,
+                "similarity_boost": self.similarity_boost,
+                "speed": self.speed,
+            },
+        }
+        if previous_text:
+            body["previous_text"] = previous_text[-PREVIOUS_TEXT_CHARS:]
+        async with self.client.stream(
+            "POST",
+            f"{ELEVENLABS_TTS_URL}/{self.voice_id}/stream",
+            params={"output_format": OUTPUT_FORMAT},
+            headers={"xi-api-key": self.api_key, "Accept": "audio/*"},
+            json=body,
+            timeout=REQUEST_TIMEOUT_S,
+        ) as response:
+            if not response.is_success:
+                await response.aread()
+                raise TTSStreamError(f"status {response.status_code}")
+            async for chunk in response.aiter_bytes():
+                if chunk:
+                    yield chunk
+
+    async def warm(self) -> None:
+        """Open a connection to ElevenLabs ahead of time; never raises."""
+        try:
+            await self.client.head(ELEVENLABS_HOST_URL, timeout=WARM_TIMEOUT_S)
+        except Exception:
+            logger.debug("ElevenLabs warm-up failed", exc_info=True)
 
     async def aclose(self) -> None:
         """Close the client, but only if this synthesiser opened it."""
@@ -255,6 +322,7 @@ def _auto_tts(settings: Settings) -> tuple[str, str]:
 
 
 __all__ = [
+    "ELEVENLABS_HOST_URL",
     "ELEVENLABS_TTS_URL",
     "MISSING_KEY",
     "MISSING_SAY",
@@ -264,5 +332,7 @@ __all__ = [
     "ElevenLabsTTS",
     "MacSayTTS",
     "NoTTS",
+    "StreamingTTS",
+    "TTSStreamError",
     "build_tts",
 ]

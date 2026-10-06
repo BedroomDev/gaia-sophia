@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     # llm (transcript distillation in gaia-prep, via OpenRouter)
     openrouter_api_key: str = ""
     llm_model: str = "anthropic/claude-sonnet-4.5"
+    # Faster model for the spoken loop only; empty = llm_model.
+    voice_llm_model: str = ""
+    llm_max_tokens: int = 220
+    llm_provider_sort: str = "latency"
 
     # scenes
     scenes_dir: Path = Path("scenes")
@@ -71,13 +75,16 @@ class Settings(BaseSettings):
     reflection_llm: bool = True
     breath_enabled: bool = True
     pulse_enabled: bool = True
+    reflection_voice: bool = False
+    reflection_voice_min_interval_minutes: float = 10.0
+    reflection_voice_quiet_after_s: float = 120.0
 
     # voice (ears and mouth: gaia.conversation.voice)
     voice_enabled: bool = False
     stt: str = "auto"  # auto|whisper|elevenlabs
     tts: str = "auto"  # auto|elevenlabs|say|none
     elevenlabs_voice_id: str = ""
-    elevenlabs_tts_model: str = "eleven_turbo_v2_5"
+    elevenlabs_tts_model: str = "eleven_flash_v2_5"
     elevenlabs_stability: float = 0.55
     elevenlabs_similarity: float = 0.8
     elevenlabs_speed: float = 0.89
@@ -99,6 +106,12 @@ class Settings(BaseSettings):
     #: Quiet window after a reply finishes before her ears trust an utterance
     #: again, so the acoustic tail of her own voice is not transcribed.
     mic_reopen_delay_s: float = 0.4
+    voice_streaming: bool = True
+    scribe_model: str = "scribe_v2"
+    stt_raw_pcm: bool = True
+    stt_speculative: bool = True
+    stt_early_silence_s: float = 0.3
+    recall_translation_budget_s: float = 0.0
 
     # runtime data
     data_dir: Path = Path("data")

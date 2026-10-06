@@ -32,10 +32,13 @@ logger = logging.getLogger(__name__)
 
 ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 
-#: Scribe's batch model.
+#: Scribe's batch model: class default; production uses settings.scribe_model.
 SCRIBE_MODEL = "scribe_v1"
 
 REQUEST_TIMEOUT_S = 30.0
+WARM_TIMEOUT_S = 3.0
+WARM_URL = "https://api.elevenlabs.io/"
+RAW_PCM_FORMAT = "pcm_s16le_16"
 
 MISSING_FASTER_WHISPER = (
     "faster-whisper is not installed. Install it with `uv sync --extra stt`, "
@@ -83,6 +86,9 @@ class WhisperSTT:
     Loading a model takes seconds and transcribing takes CPU, so both happen in
     a worker thread; the loop stays free to keep reading the microphone.
     """
+
+    #: Local transcription is not worth running speculatively on a CPU.
+    speculative_ok = False
 
     def __init__(
         self,
@@ -145,7 +151,12 @@ class ElevenLabsSTT:
 
     The audio goes up as a WAV file because that is the shape the multipart
     endpoint expects; the header costs 44 bytes on top of PCM we already have.
+    With ``raw_pcm`` (16 kHz only) the PCM goes up as it is, which Scribe
+    transcribes with lower latency.
     """
+
+    #: Cloud transcription may run on a speculative segment in the background.
+    speculative_ok = True
 
     def __init__(
         self,
@@ -153,12 +164,16 @@ class ElevenLabsSTT:
         model_id: str = SCRIBE_MODEL,
         client: httpx.AsyncClient | None = None,
         sample_rate: int = SAMPLE_RATE,
+        raw_pcm: bool = False,
+        tag_audio_events: bool | None = None,
     ) -> None:
         if not api_key:
             raise ValueError(MISSING_ELEVENLABS_KEY)
         self.api_key = api_key
         self.model_id = model_id
         self.sample_rate = sample_rate
+        self.raw_pcm = raw_pcm
+        self.tag_audio_events = tag_audio_events
         self._client = client
         self._owns_client = client is None
 
@@ -166,25 +181,37 @@ class ElevenLabsSTT:
     def client(self) -> httpx.AsyncClient:
         """The HTTP client, created on first use unless one was handed in."""
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=REQUEST_TIMEOUT_S)
+            self._client = httpx.AsyncClient(
+                timeout=REQUEST_TIMEOUT_S,
+                limits=httpx.Limits(max_keepalive_connections=4, keepalive_expiry=120.0),
+            )
         return self._client
+
+    async def warm(self) -> None:
+        """Open a connection ahead of the utterance; never raises."""
+        try:
+            await self.client.head(WARM_URL, timeout=WARM_TIMEOUT_S)
+        except Exception:
+            logger.debug("Scribe warm-up failed", exc_info=True)
 
     async def transcribe(self, pcm16_16k: bytes) -> Transcript:
         """Post one utterance to Scribe; a failed request is heard as silence."""
         if not pcm16_16k:
             return Transcript()
+        data: dict[str, str] = {"model_id": self.model_id}
+        if self.raw_pcm and self.sample_rate == 16000:
+            data["file_format"] = RAW_PCM_FORMAT
+            upload = ("utterance.pcm", pcm16_16k, "application/octet-stream")
+        else:
+            upload = ("utterance.wav", wav_bytes(pcm16_16k, self.sample_rate), "audio/wav")
+        if self.tag_audio_events is not None:
+            data["tag_audio_events"] = "true" if self.tag_audio_events else "false"
         try:
             response = await self.client.post(
                 ELEVENLABS_STT_URL,
                 headers={"xi-api-key": self.api_key},
-                data={"model_id": self.model_id},
-                files={
-                    "file": (
-                        "utterance.wav",
-                        wav_bytes(pcm16_16k, self.sample_rate),
-                        "audio/wav",
-                    )
-                },
+                data=data,
+                files={"file": upload},
                 timeout=REQUEST_TIMEOUT_S,
             )
             response.raise_for_status()
@@ -227,7 +254,13 @@ def build_stt(settings: Settings, client: httpx.AsyncClient | None = None) -> ST
         return WhisperSTT(settings.whisper_model)
     if kind == "elevenlabs":
         logger.info("STT: ElevenLabs Scribe (%s)", reason)
-        return ElevenLabsSTT(settings.elevenlabs_api_key, client=client)
+        return ElevenLabsSTT(
+            settings.elevenlabs_api_key,
+            model_id=settings.scribe_model,
+            client=client,
+            raw_pcm=settings.stt_raw_pcm,
+            tag_audio_events=False,
+        )
     raise ValueError(f"Unknown GAIA_STT={settings.stt!r}; use 'auto', 'whisper' or 'elevenlabs'.")
 
 

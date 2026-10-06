@@ -10,7 +10,9 @@ on the next ingest, or straight away if the store is there.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -64,9 +66,28 @@ class TalkSession:
         self.started_at = datetime.now()
         await services.notify(self.deps, "conversation_started")
 
-    async def turn(self, text: str) -> BrainReply:
-        """One exchange: the visitor says something, Gaia answers."""
-        reply = await self.brain.respond(text)
+    async def turn(self, text: str, on_sentence: Callable[[str], None] | None = None) -> BrainReply:
+        """One exchange: the visitor says something, Gaia answers.
+
+        With ``on_sentence`` the answer is streamed; if the turn is cancelled
+        (barge-in), whatever she had already said still goes into the transcript.
+        """
+        if on_sentence is None:
+            reply = await self.brain.respond(text)
+        else:
+            said: list[str] = []
+
+            def relay(sentence: str) -> None:
+                said.append(sentence)
+                on_sentence(sentence)
+
+            try:
+                reply = await self.brain.respond(text, on_sentence=relay)
+            except asyncio.CancelledError:
+                self.turns.append((VISITOR, text))
+                if said:
+                    self.turns.append((GAIA, " ".join(said)))
+                raise
         self.turns.append((VISITOR, text))
         self.turns.append((GAIA, reply.text))
         return reply

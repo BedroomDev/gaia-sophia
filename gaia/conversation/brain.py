@@ -7,15 +7,19 @@ utterance is used to pull a few fragments of collective memory, and the model
 may reach for her tools — changing the scene, dimming the sphere, searching the
 archive — before it says anything at all.
 
-Nothing here streams yet; that comes with the audio package.  Nothing here
+Without a sentence callback a turn is one plain completion per tool round.  With
+one, the answer is streamed and every finished sentence is handed on at once, so
+the voice can start speaking while the model is still writing.  Nothing here
 raises either: if OpenRouter is unreachable, Gaia says so in her own voice.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -25,11 +29,26 @@ from pydantic import BaseModel, Field
 
 from gaia import services
 from gaia.config import Settings
+from gaia.conversation import timing
+from gaia.conversation.sentences import SentenceChunker
 from gaia.services import Deps
 
 logger = logging.getLogger(__name__)
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+#: Pinged by :meth:`Brain.warm` to open a connection ahead of the first turn.
+OPENROUTER_HOST_URL = "https://openrouter.ai/"
+
+#: Appended to the system prompt on spoken turns only.
+SPOKEN_STYLE = (
+    "Keep spoken replies to one to three sentences unless the visitor asks for more. "
+    "Begin with a short first sentence. If you are about to search the archive, say a "
+    "few words first, then call the tool."
+)
+
+#: What goes into the history for a cut-off round in which nothing was said.
+CUT_OFF_CONTENT = "…"
 
 #: Sent with every request so OpenRouter can attribute the traffic.
 REFERER = "https://gaia-sophia.local"
@@ -162,6 +181,56 @@ class BrainReply(BaseModel):
     text: str
     tools_used: list[str] = Field(default_factory=list)
     elapsed_s: float = 0.0
+    streamed: bool = False
+
+
+class StreamError(RuntimeError):
+    """OpenRouter reported an error in the middle of a streamed answer."""
+
+
+class _Speech:
+    """What one streamed turn has said so far, and where it can be cut off."""
+
+    def __init__(self, deps: Deps, on_sentence: Callable[[str], None]) -> None:
+        self.deps = deps
+        self.on_sentence = on_sentence
+        self.chunker = SentenceChunker()
+        #: Every chunk handed to the voice in this turn, in order.
+        self.spoken: list[str] = []
+        #: The chunks of the round that is running now.
+        self.round: list[str] = []
+        #: Length of ``turn`` after the last complete round (tool results included).
+        self.committed = 1
+        #: Whether the one unstreamed retry of this turn has been used.
+        self.retried = False
+
+    def emit(self, sentence: str) -> None:
+        """Hand one chunk to the voice and announce it; the callback never raises out."""
+        index = len(self.spoken)
+        self.spoken.append(sentence)
+        self.round.append(sentence)
+        timing.mark("first_sentence")
+        services.publish(self.deps, "agent_utterance_delta", text=sentence, index=index)
+        try:
+            self.on_sentence(sentence)
+        except Exception:
+            logger.exception("The sentence callback failed")
+
+    def emit_all(self, sentences: list[str]) -> None:
+        for sentence in sentences:
+            self.emit(sentence)
+
+    @property
+    def text(self) -> str:
+        return " ".join(self.spoken)
+
+    def book(self, turn: list[dict[str, Any]]) -> None:
+        """Close ``turn`` after a cut-off: whole tool sequences plus what was said.
+
+        Synchronous on purpose, so it can run while the task is being cancelled.
+        """
+        del turn[self.committed :]
+        turn.append({"role": "assistant", "content": " ".join(self.round) or CUT_OFF_CONTENT})
 
 
 def prompt_path() -> Path:
@@ -197,8 +266,20 @@ class Brain:
     def client(self) -> httpx.AsyncClient:
         """The HTTP client, created on first use unless one was handed in."""
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=REQUEST_TIMEOUT_S)
+            self._client = httpx.AsyncClient(
+                timeout=REQUEST_TIMEOUT_S,
+                limits=httpx.Limits(
+                    max_connections=100, max_keepalive_connections=20, keepalive_expiry=120.0
+                ),
+            )
         return self._client
+
+    async def warm(self) -> None:
+        """Open a connection to OpenRouter ahead of time; never raises."""
+        try:
+            await self.client.head(OPENROUTER_HOST_URL)
+        except Exception:
+            logger.debug("OpenRouter warm-up failed", exc_info=True)
 
     async def aclose(self) -> None:
         """Close the client, but only if this brain opened it."""
@@ -208,8 +289,16 @@ class Brain:
 
     # -- one turn ----------------------------------------------------------
 
-    async def respond(self, user_text: str) -> BrainReply:
-        """Answer one utterance, using tools as often as the model asks to."""
+    async def respond(
+        self, user_text: str, on_sentence: Callable[[str], None] | None = None
+    ) -> BrainReply:
+        """Answer one utterance, using tools as often as the model asks to.
+
+        With ``on_sentence`` the answer is streamed and every finished sentence
+        is handed over as soon as it is whole; without it nothing streams.
+        """
+        if on_sentence is not None:
+            return await self._respond_streamed(user_text, on_sentence)
         started = time.perf_counter()
         await services.notify(self.deps, "user_spoke")
         services.publish(self.deps, "user_utterance", text=user_text)
@@ -217,8 +306,9 @@ class Brain:
         turn: list[dict[str, Any]] = [{"role": "user", "content": user_text}]
         tools_used: list[str] = []
         try:
-            memory = await self._recall(user_text)
-            text = await self._converse(memory, turn, tools_used)
+            memory, system = await self._prepare(user_text, spoken=False)
+            text = await self._converse(system, memory, turn, tools_used)
+            timing.mark("reply_done")
         except Exception:
             logger.exception("The brain could not complete a turn")
             text = FALLBACK_LINE
@@ -234,16 +324,86 @@ class Brain:
             elapsed_s=round(time.perf_counter() - started, 3),
         )
 
+    async def _respond_streamed(
+        self, user_text: str, on_sentence: Callable[[str], None]
+    ) -> BrainReply:
+        """One spoken turn, streamed sentence by sentence into ``on_sentence``."""
+        started = time.perf_counter()
+        timing.note("streamed", True)
+        await services.notify(self.deps, "user_spoke")
+        services.publish(self.deps, "user_utterance", text=user_text)
+
+        turn: list[dict[str, Any]] = [{"role": "user", "content": user_text}]
+        tools_used: list[str] = []
+        speech = _Speech(self.deps, on_sentence)
+        try:
+            memory, system = await self._prepare(user_text, spoken=True)
+            await self._converse_stream(system, memory, turn, tools_used, speech)
+            timing.mark("reply_done")
+        except asyncio.CancelledError:
+            # Barge-in: book what was said, synchronously, then let the cancel through.
+            speech.book(turn)
+            self.history.extend(turn)
+            self._trim()
+            services.publish(
+                self.deps,
+                "agent_utterance",
+                text=speech.text,
+                tools_used=list(tools_used),
+                interrupted=True,
+            )
+            raise
+        except Exception:
+            if speech.spoken:
+                logger.exception("The answer broke off; ending after the last whole sentence")
+                speech.book(turn)
+                self.history.extend(turn)
+                self._trim()
+            else:
+                logger.exception("The brain could not complete a turn")
+                speech.emit(FALLBACK_LINE)
+        else:
+            if not speech.spoken:
+                speech.emit(FALLBACK_LINE)
+                turn[-1] = {"role": "assistant", "content": FALLBACK_LINE}
+            self.history.extend(turn)
+            self._trim()
+
+        text = speech.text
+        await services.notify(self.deps, "agent_spoke")
+        services.publish(self.deps, "agent_utterance", text=text, tools_used=list(tools_used))
+        return BrainReply(
+            text=text,
+            tools_used=tools_used,
+            elapsed_s=round(time.perf_counter() - started, 3),
+            streamed=True,
+        )
+
+    async def _prepare(
+        self, user_text: str, spoken: bool
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Recall memory and build the system prompt, both at once."""
+        timing.mark("recall_start")
+
+        async def recall() -> list[dict[str, Any]]:
+            memory = await self._recall(user_text)
+            timing.mark("recall_done")
+            return memory
+
+        memory, prompt = await asyncio.gather(recall(), self._system_prompt(spoken=spoken))
+        return memory, {"role": "system", "content": prompt}
+
     async def _converse(
         self,
+        system: dict[str, Any],
         memory: list[dict[str, Any]],
         turn: list[dict[str, Any]],
         tools_used: list[str],
     ) -> str:
         """Drive the tool-use loop until the model finally speaks."""
-        system = {"role": "system", "content": await self._system_prompt()}
         for _ in range(MAX_TOOL_ITERATIONS):
             messages = [system, *memory, *self.history, *turn]
+            timing.mark("llm_request")
             message = await self._complete(messages, with_tools=True)
             calls = message.get("tool_calls") or []
             if not calls:
@@ -257,6 +417,7 @@ class Brain:
                     "tool_calls": calls,
                 }
             )
+            timing.count("tool_rounds")
             for call in calls:
                 result, label = await self._run_tool(call)
                 tools_used.append(label)
@@ -273,28 +434,161 @@ class Brain:
         turn.append({"role": "assistant", "content": content})
         return content
 
+    async def _converse_stream(
+        self,
+        system: dict[str, Any],
+        memory: list[dict[str, Any]],
+        turn: list[dict[str, Any]],
+        tools_used: list[str],
+        speech: _Speech,
+    ) -> None:
+        """The tool-use loop again, streamed: words before a tool call are spoken."""
+        for _ in range(MAX_TOOL_ITERATIONS):
+            messages = [system, *memory, *self.history, *turn]
+            timing.mark("llm_request")
+            message = await self._stream_round(messages, True, speech)
+            calls = message.get("tool_calls") or []
+            said = " ".join(speech.round)
+            if not calls:
+                turn.append({"role": "assistant", "content": said})
+                return
+            turn.append({"role": "assistant", "content": said, "tool_calls": calls})
+            timing.count("tool_rounds")
+            for call in calls:
+                result, label = await asyncio.shield(self._run_tool(call))
+                tools_used.append(label)
+                turn.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(call.get("id") or ""),
+                        "content": _trim_json(result),
+                    }
+                )
+            speech.committed = len(turn)
+        logger.warning("Tool loop hit %d iterations, asking for words", MAX_TOOL_ITERATIONS)
+        messages = [system, *memory, *self.history, *turn]
+        await self._stream_round(messages, False, speech)
+        turn.append({"role": "assistant", "content": " ".join(speech.round)})
+
+    async def _stream_round(
+        self, messages: list[dict[str, Any]], with_tools: bool, speech: _Speech
+    ) -> dict[str, Any]:
+        """One streamed round; one unstreamed retry if it fails before any word."""
+        speech.round = []
+        try:
+            return await self._complete_stream(messages, with_tools, speech)
+        except Exception as exc:
+            if speech.spoken or speech.retried or isinstance(exc, httpx.TimeoutException):
+                raise
+            logger.warning("Streaming failed before a word was said, retrying", exc_info=True)
+        speech.retried = True
+        speech.chunker.discard()
+        message = await self._complete(messages, with_tools, voice=True)
+        speech.emit_all(speech.chunker.feed(str(message.get("content") or "")))
+        speech.emit_all(speech.chunker.flush())
+        return message
+
     # -- the model ---------------------------------------------------------
 
-    async def _complete(self, messages: list[dict[str, Any]], with_tools: bool) -> dict[str, Any]:
-        """One non-streaming chat completion. Raises on anything unexpected."""
-        payload: dict[str, Any] = {"model": self.settings.llm_model, "messages": messages}
+    def _payload(
+        self, messages: list[dict[str, Any]], with_tools: bool, voice: bool
+    ) -> dict[str, Any]:
+        """The request body shared by both paths."""
+        model = self.settings.llm_model
+        if voice:
+            model = self.settings.voice_llm_model or self.settings.llm_model
+        payload: dict[str, Any] = {"model": model, "messages": messages}
         if with_tools:
             payload["tools"] = TOOLS
             payload["tool_choice"] = "auto"
+        if self.settings.llm_max_tokens > 0:
+            payload["max_tokens"] = self.settings.llm_max_tokens
+        if self.settings.llm_provider_sort:
+            payload["provider"] = {"sort": self.settings.llm_provider_sort}
+        return payload
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.settings.openrouter_api_key}",
+            "HTTP-Referer": REFERER,
+            "X-Title": APP_TITLE,
+        }
+
+    async def _complete(
+        self, messages: list[dict[str, Any]], with_tools: bool, voice: bool = False
+    ) -> dict[str, Any]:
+        """One non-streaming chat completion. Raises on anything unexpected."""
         response = await self.client.post(
             OPENROUTER_URL,
-            headers={
-                "Authorization": f"Bearer {self.settings.openrouter_api_key}",
-                "HTTP-Referer": REFERER,
-                "X-Title": APP_TITLE,
-            },
-            json=payload,
+            headers=self._headers(),
+            json=self._payload(messages, with_tools, voice),
             timeout=REQUEST_TIMEOUT_S,
         )
         response.raise_for_status()
         message = response.json()["choices"][0]["message"]
         if not isinstance(message, dict):  # pragma: no cover - defensive
             raise TypeError("OpenRouter returned a message that is not an object")
+        return message
+
+    async def _complete_stream(
+        self, messages: list[dict[str, Any]], with_tools: bool, speech: _Speech
+    ) -> dict[str, Any]:
+        """One streamed chat completion, its sentences emitted as they become whole.
+
+        Returns the message in the same shape as :meth:`_complete`. Raises on a
+        non-2xx answer, on an ``error`` chunk and on anything unparsable.
+        """
+        payload = self._payload(messages, with_tools, voice=True)
+        payload["stream"] = True
+        content: list[str] = []
+        calls: dict[int, dict[str, Any]] = {}
+        finish_reason: str | None = None
+        async with self.client.stream(
+            "POST",
+            OPENROUTER_URL,
+            headers=self._headers(),
+            json=payload,
+            timeout=httpx.Timeout(REQUEST_TIMEOUT_S, connect=5.0, read=20.0),
+        ) as response:
+            if not response.is_success:
+                await response.aread()
+                response.raise_for_status()
+            async for raw in response.aiter_lines():
+                line = raw.strip()
+                if not line or line.startswith(":") or not line.startswith("data:"):
+                    continue
+                data = line[len("data:") :].strip()
+                if data == "[DONE]":
+                    break
+                chunk = json.loads(data)
+                if not isinstance(chunk, dict):
+                    raise StreamError("OpenRouter sent a chunk that is not an object")
+                if chunk.get("error"):
+                    raise StreamError(f"OpenRouter error mid-stream: {chunk['error']}")
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                delta = choice.get("delta") or {}
+                text = delta.get("content")
+                if text:
+                    timing.mark("llm_first_token")
+                    content.append(text)
+                    speech.emit_all(speech.chunker.feed(text))
+                for fragment in delta.get("tool_calls") or []:
+                    timing.mark("llm_first_token")
+                    _merge_call(calls, fragment)
+                if choice.get("finish_reason"):
+                    finish_reason = str(choice["finish_reason"])
+        if finish_reason == "length" and speech.chunker.emitted > 0:
+            dropped = speech.chunker.discard()
+            if dropped:
+                logger.info("Answer hit max_tokens; dropped the unfinished %r", dropped)
+        else:
+            speech.emit_all(speech.chunker.flush())
+        message: dict[str, Any] = {"role": "assistant", "content": "".join(content)}
+        if calls:
+            message["tool_calls"] = [calls[index] for index in sorted(calls)]
         return message
 
     # -- tools -------------------------------------------------------------
@@ -374,8 +668,11 @@ class Brain:
 
     # -- context -----------------------------------------------------------
 
-    async def _system_prompt(self) -> str:
-        """Her character, plus how she is and what the room looks like now."""
+    async def _system_prompt(self, spoken: bool = False) -> str:
+        """Her character, plus how she is and what the room looks like now.
+
+        ``spoken`` adds :data:`SPOKEN_STYLE`, which keeps a voiced answer short.
+        """
         parts = [self._character()]
         now = datetime.now().astimezone()
         parts.append(
@@ -385,6 +682,8 @@ class Brain:
         live = await self._live_line()
         if live:
             parts.append(live)
+        if spoken:
+            parts.append(SPOKEN_STYLE)
         return "\n\n".join(parts)
 
     def _character(self) -> str:
@@ -415,7 +714,12 @@ class Brain:
         """Look the utterance up in the archive before the model ever sees it."""
         if self.deps.search is None or not user_text.strip():
             return []
-        found = await services.knowledge_search(self.deps, user_text, k=RETRIEVAL_K)
+        found = await services.knowledge_search(
+            self.deps,
+            user_text,
+            k=RETRIEVAL_K,
+            translation_budget_s=self.settings.recall_translation_budget_s,
+        )
         spoken = str(found.get("spoken") or "").strip()
         if not found.get("results") or not spoken:
             return []
@@ -429,6 +733,26 @@ class Brain:
             self.history = self.history[-self.history_limit :]
         while self.history and self.history[0].get("role") != "user":
             self.history.pop(0)
+
+
+def _merge_call(calls: dict[int, dict[str, Any]], fragment: Any) -> None:
+    """Fold one streamed ``delta.tool_calls`` fragment into the call at its index."""
+    if not isinstance(fragment, dict):
+        return
+    try:
+        index = int(fragment.get("index") or 0)
+    except (TypeError, ValueError):
+        index = 0
+    call = calls.setdefault(
+        index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+    )
+    if fragment.get("id"):
+        call["id"] = str(fragment["id"])
+    function = fragment.get("function") or {}
+    if function.get("name"):
+        call["function"]["name"] = str(function["name"])
+    if function.get("arguments"):
+        call["function"]["arguments"] += str(function["arguments"])
 
 
 def _thinking(name: str, arguments: dict[str, Any]) -> str:

@@ -40,13 +40,26 @@ class KnowledgeSearch:
         self.embedder = embedder
         self.translator = translator
         self.knowledge_language = knowledge_language
+        self._background: set[asyncio.Task[object]] = set()
 
-    async def search(self, query: str, k: int = 5, where: Where = None) -> list[Hit]:
-        """Return up to ``k`` chunks most similar to ``query``."""
+    async def search(
+        self,
+        query: str,
+        k: int = 5,
+        where: Where = None,
+        translation_budget_s: float | None = None,
+    ) -> list[Hit]:
+        """Return up to ``k`` chunks most similar to ``query``.
+
+        ``translation_budget_s`` caps how long the translation may be waited
+        for: ``0`` means cache only (never the network), ``None`` the full wait.
+        """
         if not query or not query.strip():
             return []
         if self.translator is None:
             return await self._search_one(query, k, where)
+        if translation_budget_s is not None:
+            return await self._search_budgeted(query, k, where, translation_budget_s)
         plain = asyncio.create_task(self._search_one(query, k, where))
         translated = await self._translate(query)
         if not translated or _normalise(translated) == _normalise(query):
@@ -56,11 +69,53 @@ class KnowledgeSearch:
         )
         return _merge(hits, translated_hits, k=k)
 
+    async def warm(self) -> None:
+        """Load the embedding model and touch the store; never raises."""
+        try:
+            vectors = await self.embedder.embed(["warm"])
+            if vectors:
+                self.store.query(vectors[0], k=1)
+        except Exception:
+            logger.debug("Knowledge warm-up failed", exc_info=True)
+
     def random(self, where: Where = None) -> Hit | None:
         """Return a random chunk, or ``None`` when the store is empty."""
         return self.store.random_chunk(where=where)
 
     # -- internals ---------------------------------------------------------
+
+    async def _search_budgeted(
+        self, query: str, k: int, where: Where, budget_s: float
+    ) -> list[Hit]:
+        """Plain search at once; the translation only as far as the budget allows."""
+        plain = asyncio.create_task(self._search_one(query, k, where))
+        translated: str | None = None
+        lookup = getattr(self.translator, "cached", None)
+        if callable(lookup):
+            try:
+                translated = lookup(query, self.knowledge_language)
+            except Exception:
+                logger.info("translation cache lookup failed", exc_info=True)
+        if translated is None and budget_s > 0:
+            task = asyncio.create_task(self._translate(query))
+            try:
+                translated = await asyncio.wait_for(asyncio.shield(task), budget_s)
+            except TimeoutError:
+                # Let it finish in the background so the cache gets filled.
+                self._background.add(task)
+                task.add_done_callback(self._reap)
+                return await plain
+        if not translated or _normalise(translated) == _normalise(query):
+            return await plain
+        hits, translated_hits = await asyncio.gather(
+            plain, self._search_quietly(translated, k, where)
+        )
+        return _merge(hits, translated_hits, k=k)
+
+    def _reap(self, task: asyncio.Task[object]) -> None:
+        self._background.discard(task)
+        if not task.cancelled():
+            task.exception()  # swallow: a failed translation costs nothing
 
     async def _search_one(self, query: str, k: int, where: Where) -> list[Hit]:
         vectors = await self.embedder.embed([query])

@@ -15,7 +15,7 @@ import inspect
 import logging
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from gaia.config import Settings
@@ -45,6 +45,11 @@ class Runtime:
     #: Barge-in asked for from the dashboard, remembered for the loop that is
     #: not running yet. ``None`` means "whatever the settings say".
     barge_in: bool | None = None
+    #: Gaia's one mouth, shared by the voice loop and the heartbeat's
+    #: reflections; built on first need by :meth:`ensure_speaker`.
+    speaker: Any | None = None
+    #: Background warm-up tasks, referenced so they are not collected mid-run.
+    _warm_tasks: set[Any] = field(default_factory=set, repr=False)
 
     def deps(self) -> Deps:
         """The dependency bundle the service layer works on."""
@@ -66,6 +71,7 @@ class Runtime:
         except KeyError:
             logger.warning("Idle scene %r is not registered", self.settings.idle_scene)
         await self._start_heartbeat()
+        self._start_reflection_voice()
         await self._start_voice()
         self._warm_knowledge()
 
@@ -76,19 +82,30 @@ class Runtime:
 
         async def _warm() -> None:
             try:
-                await self.search.search("warmup", k=1)
+                warm = getattr(self.search, "warm", None)
+                if callable(warm):
+                    await warm()
+                else:
+                    await self.search.search("warmup", k=1)
                 logger.info("Knowledge search warmed up")
             except Exception:
                 logger.debug("Knowledge warm-up skipped", exc_info=True)
 
         import asyncio
 
-        asyncio.create_task(_warm())
+        task = asyncio.create_task(_warm())
+        self._warm_tasks.add(task)
+        task.add_done_callback(self._warm_tasks.discard)
 
     async def stop(self) -> None:
         """Put it back to sleep. Safe to call without a preceding :meth:`start`."""
         await self.stop_voice()
         await self._stop_heartbeat()
+        if self.speaker is not None:
+            try:
+                await self.speaker.aclose()
+            except Exception:
+                logger.exception("Could not close the speaker")
         await self.devices.stop()
 
     async def _start_heartbeat(self) -> None:
@@ -109,6 +126,48 @@ class Runtime:
 
     # -- voice -------------------------------------------------------------
 
+    def ensure_speaker(self) -> Any | None:
+        """Build the shared :class:`~gaia.conversation.speech.Speaker` once.
+
+        It owns the TTS voice and the output device; the voice loop and the
+        heartbeat's reflections both speak through it, so they never overlap.
+        A failure (missing key, no audio device) is a warning and ``None``.
+        """
+        if self.speaker is not None:
+            return self.speaker
+        try:
+            from gaia.conversation.audio import Player, resolve_device
+            from gaia.conversation.speech import Speaker
+            from gaia.conversation.tts import build_tts
+
+            self.speaker = Speaker(
+                build_tts(self.settings),
+                Player(resolve_device(self.settings.speaker_device, "output")),
+            )
+        except Exception as exc:
+            logger.warning("No voice to speak with: %s", exc)
+            self.speaker = None
+        return self.speaker
+
+    def _start_reflection_voice(self) -> None:
+        """Let reflections speak (GS-14) — only when asked for, and never under test."""
+        settings = self.settings
+        if not (
+            settings.reflection_voice
+            and settings.heartbeat_enabled
+            and self.heartbeat is not None
+            and not under_pytest()
+        ):
+            return
+        speaker = self.ensure_speaker()
+        if speaker is not None:
+            self._give_heartbeat_speaker(speaker)
+
+    def _give_heartbeat_speaker(self, speaker: Any) -> None:
+        ctx = getattr(self.heartbeat, "ctx", None)
+        if ctx is not None:
+            ctx.speaker = speaker
+
     async def _start_voice(self) -> None:
         """Open the ears on startup, but never at the cost of the installation.
 
@@ -128,7 +187,10 @@ class Runtime:
         if self.voice is None:
             from gaia.conversation.voice import build_voice_loop
 
-            self.voice = build_voice_loop(self.deps(), self.settings, self.bus)
+            speaker = self.ensure_speaker()
+            self.voice = build_voice_loop(self.deps(), self.settings, self.bus, speaker=speaker)
+            if speaker is not None and self.heartbeat is not None:
+                self._give_heartbeat_speaker(speaker)
         if self.barge_in is not None:
             self.voice.set_barge_in(self.barge_in)
         await self.voice.start()

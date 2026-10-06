@@ -157,6 +157,7 @@ def settings(tmp_path: Path) -> Settings:
         vad="energy",
         min_silence_s=0.3,
         voice_session_timeout_s=90,
+        voice_streaming=False,
     )
 
 

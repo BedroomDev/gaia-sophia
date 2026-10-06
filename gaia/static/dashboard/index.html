@@ -40,7 +40,14 @@
 
   <section class="panel sphere-panel" aria-label="The sphere">
     <div class="sphere-stage">
-      <div class="sphere" id="sphere"></div>
+      <div class="sphere" id="sphere">
+        <div class="sphere-surface" id="sphere-surface" data-effect="solid" aria-hidden="true">
+          <i class="sphere-paint"></i>
+          <i class="sphere-flare"></i>
+          <i class="sphere-motes"></i>
+        </div>
+      </div>
+      <div class="sphere-state" id="sphere-state">–</div>
     </div>
     <div class="status" id="status" data-state="idle" hidden>
       <p class="status-line">

@@ -21,10 +21,11 @@ Frame format (per event):
 | event | fields | fires |
 |---|---|---|
 | `user_utterance` | `text` | a visitor finished speaking / typed a turn |
-| `agent_utterance` | `text`, `tools_used: [str]` | **Gaia's reply — the main signal to visualise** |
+| `agent_utterance` | `text`, `tools_used: [str]`, `interrupted?: true` | **Gaia's reply — the main signal to visualise**; `interrupted: true` when a visitor cut her off mid-answer (`text` is then what she had said so far) |
+| `agent_utterance_delta` | `text`, `index` | one spoken chunk (a sentence) of the reply in progress; fires as it is handed to the voice, just before it is heard; streaming mode only. The full `agent_utterance` still follows once per reply — do not render both |
 | `scene_changed` | `scene`, `transition_s` | Gaia (or dashboard) switched the room scene: idle, fire, ocean, forest, cosmos, heart |
 | `sphere_changed` | `sphere: {color, color2, effect, brightness, speed}` | fine-grained sphere tweak |
-| `thought` | `text`, `source`, `scene` | Gaia "remembering": an idle reflection (`source` = a document title), or what a search during a conversation turned up (`source: "conversation"`) |
+| `thought` | `text`, `source`, `scene`, `spoken: bool` | Gaia "remembering": an idle reflection (`source` = a document title), or what a search during a conversation turned up (`source: "conversation"`); `spoken` is true when Gaia is also saying it aloud (see `reflection_voice`) |
 | `thinking` | `tool`, `detail` | fired the moment Gaia reaches for a tool, before it runs — `detail` is a human-readable line ("searching memory for 'Phil Lane Cork'", "changing the room to fire"); good for a "she is working on it" beat |
 | `beat` | `bpm`, `beats` | every heartbeat (~42–88 bpm) — sync pulsing effects to this |
 | `vitals` | `mood`, `energy`, `attention`, `bpm`, `phase`, `in_conversation`, `current_thought`, … | every 2 s — mood/energy as color/intensity drivers |
@@ -32,6 +33,27 @@ Frame format (per event):
 | `conversation_started` / `conversation_ended` | `conversation_id?` | session boundaries |
 | `tool_used` | `tool` | Gaia used one of her tools |
 | `behaviour` | `name`, … | autonomous behaviour fired (idle return, attention nudge, …) |
+| `reflection_voice` | `state: started\|ended`, `text`, `source`, `interrupted?` | Gaia speaks an idle reflection aloud (opt-in, `GAIA_REFLECTION_VOICE`); `started` and `ended` both carry `text` and `source`, `ended` adds `interrupted` (true if cut off); `session_state` does not change during it |
+| `turn_latency` | see below | once per voice turn: where the time went, in whole milliseconds |
+
+### `turn_latency` fields
+
+Times are integers in milliseconds, or `null` when a stage did not happen.
+
+| field | meaning |
+|---|---|
+| `first_audio_ms` | from the visitor's real end of speech (silence detection included) to the first audio out |
+| `response_ms` | from the endpoint (silence detected) to the first audio out |
+| `endpoint_ms` | real end of speech to endpoint, i.e. the silence window |
+| `stt_ms` | endpoint to transcript ready (0 when a speculative transcript was already there) |
+| `recall_ms` | knowledge recall |
+| `llm_ttft_ms` | LLM request to first token |
+| `first_sentence_ms` | LLM request to the first complete sentence |
+| `llm_ms` | LLM request to the finished reply |
+| `tts_ttfa_ms` | speech request to the first audio |
+| `tool_rounds` | number of LLM rounds that called tools (0 if none) |
+| `streamed` | whether the streaming path was used (`GAIA_VOICE_STREAMING`) |
+| `speculative_stt` | whether the transcript came from the speculative early transcription (`GAIA_STT_SPECULATIVE`) |
 
 Unknown event types may appear over time — ignore what you don't handle.
 
@@ -65,5 +87,7 @@ with httpx.stream("GET", "http://gaia.local:8000/heartbeat/stream", timeout=None
 
 Notes
 - The projection machine must reach the Gaia laptop on port 8000 (same LAN or tunnel).
-- `agent_utterance` arrives once per completed reply (not token-streamed) in v1;
-  token-level streaming can be added later as `agent_utterance_delta` if needed.
+- `agent_utterance` arrives once per completed reply. In streaming mode
+  (`GAIA_VOICE_STREAMING=true`, the default) `agent_utterance_delta` additionally
+  fires once per spoken sentence while she answers — not per token. Use the deltas
+  to start imagery early and `agent_utterance` for the final text; never render both.

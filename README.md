@@ -225,8 +225,58 @@ installed, and better German and English voices can be added under
 System Settings → Accessibility → Spoken Content → System Voice → Manage Voices.
 
 The ElevenLabs voice settings default to the ones the conversational agent was
-tuned with (`eleven_turbo_v2_5`, stability 0.55, similarity 0.8, speed 0.89);
-`GAIA_ELEVENLABS_TTS_MODEL=eleven_v3` is worth trying if your account has it.
+tuned with (stability 0.55, similarity 0.8, speed 0.89) on `eleven_flash_v2_5`,
+the low-latency model (`eleven_turbo_v2_5` is deprecated);
+`GAIA_ELEVENLABS_TTS_MODEL=eleven_v3` or `eleven_v4_turbo` are worth trying if your account has them.
+
+### Latency
+
+The spoken path, end to end:
+
+1. The visitor stops talking; after `GAIA_MIN_SILENCE_S` of quiet the turn ends. Silence longer than `GAIA_STT_EARLY_SILENCE_S` is already transcribed in the background.
+2. Scribe returns the transcript while knowledge recall runs against the cache, never waiting on a translation.
+3. The LLM streams its answer; each finished sentence is handed on at once.
+4. ElevenLabs speaks sentence by sentence (HTTP streaming), so the first words play while the rest is still being written.
+5. Playback is one continuous output stream per reply; she stays in `speaking` until it has really finished.
+
+Every turn logs one line, and publishes the same numbers as a `turn_latency` event (see `docs/FEED.md`):
+
+```
+turn latency: first_audio=1850ms response=1050ms | endpoint=800ms stt=210ms recall=40ms llm_ttft=420ms first_sentence=610ms llm=1400ms tts=260ms | rounds=0 streamed=True
+```
+
+`first_audio` counts from the visitor's real end of speech, `response` from
+the endpoint. To compare before and after in the same room, run once with
+`GAIA_VOICE_STREAMING=false` (the old, unstreamed path) and once with the default.
+
+| setting | effect |
+| --- | --- |
+| `GAIA_VOICE_LLM_MODEL` | a faster model for the spoken loop only (empty = `GAIA_LLM_MODEL`) |
+| `GAIA_LLM_MAX_TOKENS` | cap on a spoken answer (220); keeps replies short |
+| `GAIA_LLM_PROVIDER_SORT` | OpenRouter provider routing, `latency` by default |
+| `GAIA_ELEVENLABS_TTS_MODEL` | `eleven_flash_v2_5` by default; trade speed against quality |
+| `GAIA_STT_SPECULATIVE` | transcribe during the silence window and keep the result if the visitor stays quiet |
+| `GAIA_STT_EARLY_SILENCE_S` | how much silence (0.3 s) before that speculative transcription starts |
+| `GAIA_RECALL_TRANSLATION_BUDGET_S` | how long recall may wait for a translation (0 = never) |
+| `GAIA_MIN_SILENCE_S` | end-of-turn silence (0.8 s); shorter cuts off people who pause to think and changes how music blips merge into segments, so retune the music filters if you lower it |
+
+### Voice reflections
+
+Left alone, Gaia can say one of her idle reflections out loud. It is off by
+default, because unasked sound on the dome speakers and the TTS cost should be a
+deliberate choice:
+
+```bash
+GAIA_REFLECTION_VOICE=true
+```
+
+Only her own musings are spoken, never raw excerpts, and only whole sentences up
+to 320 characters. At most one is spoken every
+`GAIA_REFLECTION_VOICE_MIN_INTERVAL_MINUTES` (10), and only after
+`GAIA_REFLECTION_VOICE_QUIET_AFTER_S` (120) seconds without any interaction. It
+never starts while a visitor is being heard or answered, and she does not
+wake herself with it: the microphone treats a reflection like her own speech.
+The feed shows `reflection_voice` events and `spoken: true` on the `thought`.
 
 ### Hearing
 

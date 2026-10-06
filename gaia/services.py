@@ -162,13 +162,33 @@ async def current_state(deps: Deps) -> dict[str, Any]:
     return {**state, "vitals": await vitals(deps)}
 
 
-async def knowledge_search(deps: Deps, query: str = "", k: int = 5) -> dict[str, Any]:
+def _accepts_budget(method: Any) -> bool:
+    """Whether a search method takes ``translation_budget_s`` (by name or ``**kwargs``)."""
+    try:
+        parameters = inspect.signature(method).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == "translation_budget_s" or p.kind is inspect.Parameter.VAR_KEYWORD
+        for p in parameters
+    )
+
+
+async def knowledge_search(
+    deps: Deps,
+    query: str = "",
+    k: int = 5,
+    translation_budget_s: float | None = None,
+) -> dict[str, Any]:
     """Search the collective memory of past sessions."""
     search = deps.search
     if search is None:
         return {"results": [], "spoken": NO_KNOWLEDGE}
     try:
-        hits = await search.search(query, k=k)
+        if translation_budget_s is None or not _accepts_budget(search.search):
+            hits = await search.search(query, k=k)
+        else:
+            hits = await search.search(query, k=k, translation_budget_s=translation_budget_s)
     except Exception:
         logger.exception("Knowledge search failed for %r", query)
         return {"results": [], "spoken": NO_KNOWLEDGE}

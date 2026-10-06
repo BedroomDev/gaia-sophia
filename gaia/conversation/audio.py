@@ -23,10 +23,11 @@ import contextlib
 import io
 import logging
 import math
+import queue
 import shutil
 import tempfile
 import wave
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -57,6 +58,18 @@ VAD_AGGRESSIVENESS = 3
 #: How much audio from *before* the first speech frame we keep, so utterances
 #: do not start clipped.
 PREROLL_FRAMES = 8
+
+#: How much streamed audio :meth:`Player.play_stream` collects before the
+#: first write, so a slow second chunk does not underrun the speaker.
+STREAM_PREBUFFER_S = 0.06
+
+#: How long the stream writer waits for the next chunk before looking again
+#: whether it has been stopped.
+_STREAM_POLL_S = 0.05
+
+#: Queue markers for the stream writer: the source has ended / wake up and look.
+_STREAM_END = object()
+_STREAM_WAKE = object()
 
 DeviceKind = Literal["input", "output"]
 
@@ -313,6 +326,29 @@ class Segmenter:
         """Whether a segment is currently open."""
         return self._open
 
+    @property
+    def trailing_silence_s(self) -> float:
+        """How long the open segment has been quiet at its end; 0.0 with none open."""
+        if not self._open:
+            return 0.0
+        return self._silence_frames * self.frame_ms / 1000
+
+    def pending(self) -> bytes | None:
+        """The open segment's audio, if :meth:`_close` would hand it on right now.
+
+        Applies exactly the same length and density checks as :meth:`_close`,
+        but changes nothing — the segment stays open and keeps growing.  Used
+        to start transcribing early while the visitor may still go on talking.
+        """
+        if not self._open:
+            return None
+        speech_frames, window = self._speech_frames, self._window_frames
+        if speech_frames < self.min_speech_frames:
+            return None
+        if window and speech_frames / window < self.min_speech_ratio:
+            return None
+        return b"".join(self._frames)
+
     def reset(self) -> None:
         """Forget any half-heard utterance.
 
@@ -481,11 +517,29 @@ class Player:
         ("mpg123", ("-q",)),
     )
 
-    def __init__(self, device: int | None = None, sample_rate: int = SAMPLE_RATE) -> None:
+    def __init__(
+        self,
+        device: int | None = None,
+        sample_rate: int = SAMPLE_RATE,
+        stream_factory: Callable[[], Any] | None = None,
+    ) -> None:
         self.device = device
         self.sample_rate = sample_rate
+        self._stream_factory: Callable[[], Any] = stream_factory or self._default_stream
         self._process: asyncio.subprocess.Process | None = None
+        self._stream_queue: queue.Queue[Any] | None = None
         self._stopped = False
+
+    def _default_stream(self) -> Any:
+        """A PortAudio output stream for this player's device and rate (not started)."""
+        import sounddevice
+
+        return sounddevice.RawOutputStream(
+            samplerate=self.sample_rate,
+            device=self.device,
+            channels=CHANNELS,
+            dtype="int16",
+        )
 
     async def play(self, audio: bytes, fmt: str = "mp3") -> None:
         """Play ``audio``, returning when it has finished or been stopped."""
@@ -500,6 +554,9 @@ class Player:
     async def stop(self) -> None:
         """Cut the current playback short."""
         self._stopped = True
+        stream_queue = self._stream_queue
+        if stream_queue is not None:
+            stream_queue.put_nowait(_STREAM_WAKE)
         process, self._process = self._process, None
         if process is None or process.returncode is not None:
             return
@@ -539,17 +596,128 @@ class Player:
                 return [found, *flags]
         return None
 
+    async def play_stream(
+        self,
+        chunks: AsyncIterator[bytes],
+        on_first_audio: Callable[[], None] | None = None,
+    ) -> None:
+        """Play raw PCM while it is still arriving; return once it has been heard.
+
+        One output stream serves the whole of ``chunks``.  A writer thread
+        holds back the first write until :data:`STREAM_PREBUFFER_S` of audio
+        (or the end of the source) is there, then feeds PortAudio frame by
+        frame.  ``on_first_audio`` is called once on the event loop just
+        before the first write.  The call only returns after the stream has
+        played out — or promptly, without the rest, after :meth:`stop`.  When
+        cancelled or when ``chunks`` raises, the writer is stopped and joined,
+        the source is closed and the error passes on.
+        """
+        self._stopped = False
+        loop = asyncio.get_running_loop()
+        pipe: queue.Queue[Any] = queue.Queue()
+        self._stream_queue = pipe
+        iterator = aiter(chunks)
+        writer = asyncio.ensure_future(
+            asyncio.to_thread(self._write_stream, pipe, loop, on_first_audio)
+        )
+        next_chunk: asyncio.Future[bytes] | None = None
+        try:
+            carry = b""
+            while True:
+                next_chunk = asyncio.ensure_future(anext(iterator))
+                await asyncio.wait({next_chunk, writer}, return_when=asyncio.FIRST_COMPLETED)
+                if writer.done():
+                    break  # the writer is gone before the end: stopped, or it failed
+                try:
+                    chunk = next_chunk.result()
+                except StopAsyncIteration:
+                    next_chunk = None
+                    break
+                next_chunk = None
+                data = carry + chunk
+                cut = len(data) - len(data) % SAMPLE_WIDTH
+                carry = data[cut:]
+                if cut:
+                    pipe.put(data[:cut])
+            if carry:
+                logger.debug("Dropping a ragged %d byte tail of streamed audio", len(carry))
+            pipe.put(_STREAM_END)
+            await asyncio.shield(writer)
+        except BaseException:
+            self._stopped = True
+            pipe.put(_STREAM_WAKE)
+            raise
+        finally:
+            try:
+                if next_chunk is not None:
+                    if not next_chunk.done():
+                        next_chunk.cancel()
+                        await asyncio.wait({next_chunk})
+                    if not next_chunk.cancelled():
+                        next_chunk.exception()  # retrieved, so asyncio does not warn
+                aclose = getattr(iterator, "aclose", None)
+                if aclose is not None:
+                    with contextlib.suppress(Exception):
+                        await aclose()
+                if not writer.done():
+                    await asyncio.wait({writer})  # join the thread; it is stopping
+                if not writer.cancelled() and writer.exception() is not None:
+                    logger.debug("Stream writer failed", exc_info=writer.exception())
+            finally:
+                if self._stream_queue is pipe:
+                    self._stream_queue = None
+
+    def _write_stream(
+        self,
+        pipe: queue.Queue[Any],
+        loop: asyncio.AbstractEventLoop,
+        on_first_audio: Callable[[], None] | None,
+    ) -> None:
+        """Writer thread for :meth:`play_stream`: prebuffer, then frame by frame."""
+        prebuffer = round(STREAM_PREBUFFER_S * self.sample_rate) * SAMPLE_WIDTH * CHANNELS
+        stream = self._stream_factory()
+        try:
+            stream.start()
+            buffer = bytearray()
+            ended = False
+            started = False
+            while not self._stopped:
+                wanted = prebuffer if not started else FRAME_BYTES
+                if not ended and len(buffer) < wanted:
+                    try:
+                        item = pipe.get(timeout=_STREAM_POLL_S)
+                    except queue.Empty:
+                        continue
+                    if item is _STREAM_END:
+                        ended = True
+                    elif item is not _STREAM_WAKE:
+                        buffer += item
+                    continue
+                if not buffer:
+                    break  # the source ended and everything has been written
+                if not started:
+                    started = True
+                    if on_first_audio is not None:
+                        with contextlib.suppress(RuntimeError):  # loop already closed
+                            loop.call_soon_threadsafe(on_first_audio)
+                size = min(FRAME_BYTES, len(buffer))
+                stream.write(bytes(buffer[:size]))
+                del buffer[:size]
+        finally:
+            if self._stopped:
+                halt = getattr(stream, "abort", None) or stream.stop
+            else:
+                halt = stream.stop  # waits until the last frame has been heard
+            with contextlib.suppress(Exception):
+                halt()
+            with contextlib.suppress(Exception):
+                stream.close()
+
     async def _play_pcm(self, audio: bytes) -> None:
         """Blocking PortAudio playback, pushed onto a worker thread."""
-        import sounddevice
 
         def run() -> None:
-            stream = sounddevice.RawOutputStream(
-                samplerate=self.sample_rate,
-                device=self.device,
-                channels=CHANNELS,
-                dtype="int16",
-            )
+            stream = self._stream_factory()
             stream.start()
             try:
                 for offset in range(0, len(audio), FRAME_BYTES):
@@ -573,6 +741,7 @@ __all__ = [
     "MIN_SPEECH_S",
     "SAMPLE_RATE",
     "SAMPLE_WIDTH",
+    "STREAM_PREBUFFER_S",
     "VAD_AGGRESSIVENESS",
     "EnergyVAD",
     "MicStream",

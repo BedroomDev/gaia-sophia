@@ -98,6 +98,16 @@ class LLMQueryTranslator:
         self._remember(key, translated)
         return translated
 
+    def cached(self, query: str, target_language: str) -> str | None:
+        """Return a remembered translation, or ``None``. Never touches the network."""
+        if not query or not query.strip():
+            return None
+        key = (query.lower(), target_language)
+        hit = self._cache.get(key)
+        if hit is not None:
+            self._cache[key] = self._cache.pop(key)  # keep it warm (LRU)
+        return hit
+
     async def _ask(self, query: str, target_language: str) -> str | None:
         """One completion; every failure becomes an INFO line and ``None``."""
         try:

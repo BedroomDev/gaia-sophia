@@ -10,11 +10,16 @@ const SESSION_LABELS = { listening: 'Listening', thinking: 'Thinking', speaking:
 const SECRET_KEY = 'gaia.tool_secret';
 const RECONNECT_MIN_MS = 1000;
 const RECONNECT_MAX_MS = 30000;
+/* Sphere effects the dashboard can draw; anything else is shown as solid. */
+const EFFECTS = ['solid', 'breathe', 'fire', 'wave', 'sparkle', 'rainbow'];
+const FADE_DEFAULT_S = 1;
+const FADE_MAX_S = 20;
 
 const $ = (id) => document.getElementById(id);
 const el = {
   conn: $('conn'), connText: $('conn-text'),
-  sphere: $('sphere'), bpm: $('bpm'), mood: $('mood'), phase: $('phase'),
+  sphere: $('sphere'), sphereSurface: $('sphere-surface'), sphereState: $('sphere-state'),
+  bpm: $('bpm'), mood: $('mood'), phase: $('phase'),
   energyBar: $('energy-bar'), energyValue: $('energy-value'),
   attentionBar: $('attention-bar'), attentionValue: $('attention-value'),
   uptime: $('uptime'), lastVisitor: $('last-visitor'), beats: $('beats'),
@@ -65,20 +70,47 @@ function ago(seconds) {
 
 /* ---------- the sphere ---------- */
 
-function darken(hex, factor) {
-  const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
-  if (!m) return '#101418';
-  const n = parseInt(m[1], 16);
-  const c = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => Math.round(v * factor));
-  return 'rgb(' + c.join(',') + ')';
+/** [r, g, b] from '#rrggbb' or a computed 'rgb(r, g, b)'; null if neither. */
+function rgbOf(color) {
+  const hex = /^#?([0-9a-f]{6})$/i.exec(color || '');
+  if (hex) {
+    const n = parseInt(hex[1], 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  const rgb = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i.exec(color || '');
+  return rgb ? rgb.slice(1, 4).map(Number) : null;
 }
 
+function darken(color, factor) {
+  const rgb = rgbOf(color);
+  if (!rgb) return '#101418';
+  return 'rgb(' + rgb.map((v) => Math.round(Math.min(255, v * factor))).join(',') + ')';
+}
+
+/** A 0..1 number, or the fallback when the field is missing. */
+const unit = (v, fallback) => (typeof v === 'number' && isFinite(v) ? Math.max(0, Math.min(1, v)) : fallback);
+
+/** How long the next colour/brightness change takes to fade in (transition_s). */
+function setFade(seconds) {
+  const s = Number(seconds);
+  const fade = seconds == null || !isFinite(s) ? FADE_DEFAULT_S : Math.max(0, Math.min(FADE_MAX_S, s));
+  el.sphereSurface.style.setProperty('--sphere-fade', fade + 's');
+}
+
+/** The full sphere state: colours, effect, tempo and brightness — CSS does the drawing. */
 function paintSphere(sphere) {
   if (!sphere || !sphere.color) return;
   const outer = sphere.color2 || darken(sphere.color, 0.35);
-  el.sphere.style.background =
-    'radial-gradient(circle at 36% 30%, ' + sphere.color + ' 0%, ' + outer + ' 76%)';
+  const effect = EFFECTS.includes(sphere.effect) ? sphere.effect : 'solid';
+  const level = unit(sphere.brightness, 0.7);
+  const surface = el.sphereSurface.style;
+  surface.setProperty('--sphere-c1', sphere.color);
+  surface.setProperty('--sphere-c2', outer);
+  surface.setProperty('--sphere-level', String(level));
+  surface.setProperty('--sphere-speed', String(unit(sphere.speed, 0.5)));
+  el.sphereSurface.dataset.effect = effect;
   el.sphere.dataset.color = sphere.color;
+  el.sphereState.textContent = effect + ' · ' + pct(level) + '%';
 }
 
 /** One heartbeat: scale up fast, ease back down (CSS owns the timing). */
@@ -94,10 +126,14 @@ function breathe(now) {
   lastFrame = now;
   breathPhase = (breathPhase + dt * (breathBpm / 240)) % 1;
   const wave = (Math.sin(breathPhase * Math.PI * 2) + 1) / 2;
-  const color = el.sphere.dataset.color || '#2E8B57';
+  // Follow the colour and brightness mid-fade; the default brightness (0.7) keeps the old glow.
+  const surface = getComputedStyle(el.sphereSurface);
+  const color = surface.getPropertyValue('--sphere-c1').trim() || el.sphere.dataset.color || '#2E8B57';
+  const level = parseFloat(surface.getPropertyValue('--sphere-level'));
+  const gain = 0.25 + (isNaN(level) ? 0.7 : level) * 1.07;
   el.sphere.style.boxShadow =
-    '0 0 ' + (34 + wave * 62).toFixed(0) + 'px ' + (2 + wave * 16).toFixed(0) + 'px ' +
-    darken(color, 0.28 + wave * 0.42);
+    '0 0 ' + ((34 + wave * 62) * gain).toFixed(0) + 'px ' + ((2 + wave * 16) * gain).toFixed(0) + 'px ' +
+    darken(color, Math.min(1, (0.28 + wave * 0.42) * gain));
   requestAnimationFrame(breathe);
 }
 
@@ -316,10 +352,12 @@ function connect() {
     const d = JSON.parse(e.data) || {};
     renderScene(d.scene);
     addEvent('scene_changed', d);
+    setFade(d.transition_s);
     refreshSphere();
   });
   source.addEventListener('sphere_changed', (e) => {
     const d = JSON.parse(e.data) || {};
+    setFade(d.transition_s);
     paintSphere(d.sphere);
     addEvent('sphere_changed', d);
   });

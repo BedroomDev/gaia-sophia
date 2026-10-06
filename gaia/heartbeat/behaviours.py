@@ -83,6 +83,9 @@ MUSING_TIMEOUT_S = 10.0
 #: How much of the memory the model is shown.
 MUSING_SOURCE_CHARS = 800
 
+#: Longest musing Gaia says aloud (whole sentences only, never the feed's cut-off text).
+REFLECTION_SPOKEN_MAX_CHARS = 320
+
 #: Quote characters a memory (or an obliging model) likes to wrap words in.
 _QUOTES = "\"'`«»„“”‘’"
 
@@ -97,6 +100,10 @@ class Context:
     settings: Settings
     bus: EventBus
     store: object | None = None
+    #: The shared speech resource (``Speaker``), set by the runtime. The docking
+    #: point for a later presence trigger is ``engine.run_behaviour(reflection)``;
+    #: every gate in :class:`Reflection` applies to it already.
+    speaker: Any | None = None
     #: Held while anything transient is on the LEDs (breath, pulse, sparkle cue).
     transient_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -260,6 +267,9 @@ class Reflection(Behaviour):
     transition_s: ClassVar[float] = 15.0
     curious_attention: ClassVar[float] = 0.4
 
+    def __init__(self) -> None:
+        self._last_spoken_at: datetime | None = None
+
     def interval_for(self, settings: Settings) -> float:
         return max(1.0, settings.reflection_interval_minutes * 60.0)
 
@@ -291,13 +301,56 @@ class Reflection(Behaviour):
         current = ctx.orchestrator.current_scene
         if scene is not None and (current is None or current.name != scene):
             await ctx.orchestrator.apply(scene, transition_s=self.transition_s)
+        speakable = (
+            _whole_sentences(thought, REFLECTION_SPOKEN_MAX_CHARS) if kind == "musing" else ""
+        )
+        task = await self._speak(ctx, speakable)
         ctx.bus.publish(
             "thought",
             text=vitals.current_thought,
             source=source,
             scene=scene,
             kind=kind,
+            spoken=task is not None,
         )
+        if task is not None:
+            ctx.bus.publish("reflection_voice", state="started", text=speakable, source=source)
+            task.add_done_callback(
+                lambda t: ctx.bus.publish(
+                    "reflection_voice",
+                    state="ended",
+                    text=speakable,
+                    source=source,
+                    interrupted=t.cancelled(),
+                )
+            )
+
+    async def _speak(self, ctx: Context, speakable: str) -> asyncio.Task[None] | None:
+        """Hand ``speakable`` to the speaker if every gate allows it. Never raises."""
+        settings = ctx.settings
+        vitals = ctx.vitals
+        if not settings.reflection_voice or ctx.speaker is None or not speakable:
+            return None
+        if vitals.in_conversation:
+            return None
+        quiet = vitals.seconds_since_interaction()
+        if quiet is not None and quiet < settings.reflection_voice_quiet_after_s:
+            return None
+        now = vitals.clock()
+        if (
+            self._last_spoken_at is not None
+            and (now - self._last_spoken_at).total_seconds()
+            < settings.reflection_voice_min_interval_minutes * 60.0
+        ):
+            return None
+        try:
+            task = await ctx.speaker.interject(speakable, owner="reflection")
+        except Exception:
+            logger.exception("Could not speak the reflection")
+            return None
+        if task is not None:
+            self._last_spoken_at = now
+        return task
 
     async def _distilled_chunk(self, store: object) -> Any:
         """Draw random chunks until one comes from a distilled section.
@@ -410,6 +463,15 @@ def _excerpt(text: str) -> str:
         if not _HEADING_LINE.match(line)
     ]
     return _shorten(" ".join(line for line in lines if line), THOUGHT_MAX_CHARS)
+
+
+def _whole_sentences(text: str, limit: int) -> str:
+    """The longest run of whole sentences (ending ``.``, ``!``, ``?``) within ``limit``."""
+    collapsed = " ".join(text.split())
+    window = collapsed[: limit + 1]
+    ends = [m.end() for m in re.finditer(r"[.!?](?=\s|$)", window)]
+    ends = [e for e in ends if e <= limit]
+    return collapsed[: ends[-1]].strip() if ends else ""
 
 
 def _shorten(text: str, limit: int) -> str:
