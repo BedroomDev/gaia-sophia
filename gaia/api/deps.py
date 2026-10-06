@@ -27,3 +27,17 @@ async def verify_tool_secret(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing tool secret",
         )
+
+
+async def verify_same_site(request: Request) -> None:
+    """Refuse requests a browser marks as ``Sec-Fetch-Site: cross-site``.
+
+    A missing header is allowed (curl, older browsers). There is deliberately no
+    Origin/Host comparison: behind a reverse proxy it would turn away legitimate
+    clicks on the dashboard.
+    """
+    if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-site control requests are not allowed",
+        )

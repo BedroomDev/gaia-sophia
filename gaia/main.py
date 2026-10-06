@@ -20,6 +20,7 @@ from gaia.api import health as health_api
 from gaia.api import heartbeat as heartbeat_api
 from gaia.api import tools as tools_api
 from gaia.api import webhooks as webhooks_api
+from gaia.api.auth import BasicAuthMiddleware
 from gaia.config import Settings, get_settings
 from gaia.runtime import build_runtime
 
@@ -63,6 +64,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         summary="Voice-driven scene orchestration for sphere and projection.",
         lifespan=_lifespan,
     )
+    if settings.basic_auth_password:
+        # Added before CORS on purpose: the middleware added last runs outermost,
+        # so CORS still answers preflights and decorates the 401s.
+        app.add_middleware(
+            BasicAuthMiddleware,
+            username=settings.basic_auth_user,
+            password=settings.basic_auth_password,
+        )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -138,6 +147,17 @@ def run() -> None:
     """``gaia-server``: serve the app with uvicorn using the configured host/port."""
     settings = get_settings()
     configure_logging(settings.log_level)
+    if settings.require_basic_auth and not settings.basic_auth_password:
+        logger.error(
+            "GAIA_REQUIRE_BASIC_AUTH is set but GAIA_BASIC_AUTH_PASSWORD is empty"
+            " — refusing to start"
+        )
+        raise SystemExit(2)
+    if not settings.basic_auth_password:
+        logger.warning(
+            "GAIA_BASIC_AUTH_PASSWORD is not set — the pages and the dashboard controls"
+            " are open to anyone who can reach this port"
+        )
     if settings.tool_secret in WEAK_TOOL_SECRETS:
         logger.warning(
             "GAIA_TOOL_SECRET is unset or 'change-me' — anyone on the network can drive the tools"

@@ -6,8 +6,11 @@ can watch the heartbeat without any hardware attached.
 
 Everything the page needs at runtime it already has: ``/health`` for the current
 scene, ``/heartbeat/stream`` for the live events and ``/dashboard/config`` here
-for the scene buttons. Only *changing* something (``/tools/set_scene``) asks for
-the tool secret, which the page collects once and keeps in ``localStorage``.
+for the scene buttons. *Changing* something goes through ``/dashboard/control/*``
+— the same handlers as ``/tools/*``, but without the tool secret: these routes
+are protected by the Basic Auth in front of the whole page (when a password is
+set) and refuse requests a browser marks as cross-site. ``/tools/*`` itself
+stays guarded by the tool secret for the ElevenLabs agent.
 """
 
 from __future__ import annotations
@@ -16,15 +19,28 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, FastAPI, HTTPException, Request, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from gaia.api import state as app_state
+from gaia.api import tools as tools_api
+from gaia.api.deps import verify_same_site
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["dashboard"])
+
+#: Scene, sphere and voice controls for the dashboard: the ``/tools/*`` handlers
+#: without the tool secret (see the module docstring for what protects them).
+control = APIRouter(
+    prefix="/dashboard/control",
+    tags=["dashboard"],
+    dependencies=[Depends(verify_same_site)],
+)
+control.add_api_route("/set_scene", tools_api.set_scene, methods=["POST"])
+control.add_api_route("/set_sphere", tools_api.set_sphere, methods=["POST"])
+control.add_api_route("/voice", tools_api.voice, methods=["POST"])
 
 #: Package directory the static assets are served from.
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -87,10 +103,10 @@ async def projection_page() -> FileResponse:
 
 @router.get("/dashboard/config")
 async def dashboard_config(request: Request) -> dict[str, Any]:
-    """The scenes the page may offer, and whether pressing them needs a secret.
+    """The scenes the page may offer; pressing them never needs a tool secret.
 
-    Read-only and unauthenticated on purpose: knowing the scene names reveals
-    nothing, and the page has to render its buttons before anyone types a key.
+    Read-only: knowing the scene names reveals nothing. ``secret_required`` stays
+    in the payload (always false) so older page versions keep working.
     """
     registry = app_state.get(request, "registry")
     scenes = registry.list() if registry else []
@@ -98,7 +114,7 @@ async def dashboard_config(request: Request) -> dict[str, Any]:
         "scenes": [
             {"name": s.name, "description": s.description, "tags": list(s.tags)} for s in scenes
         ],
-        "secret_required": True,
+        "secret_required": False,
     }
 
 
@@ -109,6 +125,7 @@ def mount(app: FastAPI) -> None:
     than raised — the installation must still come up without it.
     """
     app.include_router(router)
+    app.include_router(control)
     if not STATIC_DIR.is_dir():
         logger.warning("Static directory %s is missing, dashboard assets unavailable", STATIC_DIR)
         return

@@ -1,4 +1,8 @@
-"""Liveness and status endpoint."""
+"""Liveness and status endpoints.
+
+``/healthz`` is the unauthenticated probe for the container; ``/health`` shows
+the scene and vitals and therefore sits behind the Basic Auth when it is on.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +17,12 @@ from gaia.api import state as app_state
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["health"])
+
+
+@router.get("/healthz", include_in_schema=False)
+async def healthz() -> dict[str, bool]:
+    """Bare liveness probe for container health checks; needs no login and touches nothing."""
+    return {"ok": True}
 
 
 @router.get("/health")

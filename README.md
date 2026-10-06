@@ -82,6 +82,9 @@ and the memory helpers (`gaia/conversation/memory.py`) put it to work.
 | `knowledge/` | The knowledge base (see `knowledge/README.md`) |
 | `agent/` | `prompt.md` (persona) and the legacy ElevenLabs agent definition |
 | `docs/FEED.md` | The realtime event contract for other systems |
+| `Dockerfile`, `.dockerignore` | The server image for Docker / Coolify |
+| `deploy/` | `coolify.env.example` (environment template) and `smoke.sh` (post-deploy check) |
+| `docs/DEPLOY.md` | Deploying on a server: Coolify step by step, protection, knowledge, backup |
 
 ## Setup
 
@@ -134,23 +137,44 @@ uv run gaia-server
 
 It serves on `GAIA_HOST:GAIA_PORT` (default `0.0.0.0:8000`), applies the idle
 scene on startup and shuts the devices down again on exit. A warning is logged
-if `GAIA_TOOL_SECRET` is empty or `change-me`.
+if `GAIA_TOOL_SECRET` is empty or `change-me`, and another one if
+`GAIA_BASIC_AUTH_PASSWORD` is empty: without it the pages and the dashboard
+controls are open to anyone who can reach the port.
 
 Check it is alive:
 
 ```bash
 curl -s localhost:8000/health | jq
+curl -s localhost:8000/healthz     # {"ok": true}; never needs a login
 ```
 
 With the default `GAIA_SPHERE_DRIVER=null` and `GAIA_PROJECTION_DRIVER=null`
 nothing is sent to real hardware — the drivers only log what they would do, so
 the whole system can be developed and demoed on a laptop.
 
+## Deploy on a server (Docker, Coolify)
+
+The `Dockerfile` builds a headless server image: CPU-only PyTorch, the local
+embedding model baked in, user `gaia`, state in one volume at `/var/lib/gaia`,
+no `.env` and no knowledge inside. It serves the dashboard, `/sphere`,
+`/projection`, the heartbeat with written musings, the feed, `/tools/*`, the
+webhook and the knowledge tools. She cannot listen or speak there (no
+microphone, no loudspeaker) and does not drive WLED or OSC hardware; for a
+spoken conversation run `./run.sh` on a machine that has both. Set
+`GAIA_BASIC_AUTH_PASSWORD`; the image refuses to start without it.
+
+- [`docs/DEPLOY.md`](docs/DEPLOY.md): Coolify step by step, access
+  protection, bringing knowledge in, checks, update and backup.
+- `deploy/coolify.env.example`: the environment to paste into Coolify.
+- `deploy/smoke.sh`: `deploy/smoke.sh https://<domain> <user> <password>`
+  checks the deployed instance.
+
 ## The pages
 
 All three are plain HTML and ES modules served by the server itself: no build
 step, no CDN. They read the live event stream (`/heartbeat/stream`) and need no
-secret to look; only the dashboard's controls ask for it.
+secret. With `GAIA_BASIC_AUTH_PASSWORD` set, all three sit behind a login;
+without it they are open to anyone who can reach the port.
 
 | URL | What it is |
 | --- | --- |
@@ -161,13 +185,16 @@ secret to look; only the dashboard's controls ask for it.
 ### `/dashboard`
 
 Vitals, the sphere, the scene buttons, the live conversation transcript, the
-event log and the thoughts stream. The controls need the tool secret, which the
-page asks for once and keeps in the browser's `localStorage`.
+event log and the thoughts stream. The controls need no secret: they call
+`POST /dashboard/control/set_scene`, `/set_sphere` and `/voice`, which are
+protected by the login (`GAIA_BASIC_AUTH_PASSWORD`) and refuse requests the
+browser marks cross-site. Without a password they are open to anyone who can
+reach the port.
 
 - **Voice**: Start and Stop for the ears, and the barge-in switch (the block
   stays visible even when the voice is not running).
 - **Sphere**: colour, second colour, effect, brightness and speed; changes are
-  sent to `/tools/set_sphere` after a short pause and follow the sphere when
+  sent to `/dashboard/control/set_sphere` after a short pause and follow the sphere when
   Gaia changes it.
 - **Latency**: the last turn's `turn_latency` numbers plus the mean of the
   last ten.
@@ -694,7 +721,10 @@ After a conversation ends, the new file is indexed straight away
 ## The tool endpoints
 
 Every `/tools/*` endpoint is `POST` with a JSON body and requires the shared
-secret in the `X-Gaia-Tool-Secret` header. Without it you get `401`.
+secret in the `X-Gaia-Tool-Secret` header. Without it you get `401`. They keep
+asking for the secret when `GAIA_BASIC_AUTH_PASSWORD` is set: `/tools/*` is
+exempt from the login, so machines can call it. The dashboard does not use
+these endpoints.
 
 ```bash
 SECRET=$(grep GAIA_TOOL_SECRET .env | cut -d= -f2)
@@ -737,7 +767,8 @@ curl -s -X POST localhost:8000/tools/voice -H "$H" \
 `display` takes `text` (at most 280 characters), `image_url` (`/static/...` or
 an allowed host), `seconds` (0 to 120, shown for 3 to 120) and `clear`.
 
-Read-only endpoints need no secret:
+Read-only endpoints need no tool secret (with `GAIA_BASIC_AUTH_PASSWORD` set they
+need the login; add `-u user:password` to `curl`):
 
 ```bash
 curl -s localhost:8000/health | jq

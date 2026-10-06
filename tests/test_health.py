@@ -30,6 +30,12 @@ def client(tmp_path: Path):
         yield test_client
 
 
+def test_healthz_is_a_bare_liveness_probe(client: TestClient) -> None:
+    response = client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+
+
 def test_health_reports_devices_and_scene(client: TestClient) -> None:
     response = client.get("/health")
     assert response.status_code == 200

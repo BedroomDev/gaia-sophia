@@ -1,0 +1,12 @@
+# Allowlist: everything is excluded, only what the image needs comes back in.
+# Nothing private (.env, data/, knowledge/, .git, tests) can ever reach the build context.
+*
+!pyproject.toml
+!uv.lock
+!gaia/
+!agent/
+!scenes/
+
+**/__pycache__/
+**/*.py[cod]
+**/.DS_Store

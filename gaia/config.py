@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     shutdown_grace_s: float = 3.0
     #: Accept post-call webhooks without a signature secret (off = 404).
     webhook_allow_unsigned: bool = False
+    #: HTTP Basic Auth for pages, feed and dashboard controls; off while the password is empty.
+    basic_auth_user: str = "gaia"
+    basic_auth_password: str = ""
+    #: Refuse to start without a Basic Auth password (the Docker image sets this).
+    require_basic_auth: bool = False
 
     # elevenlabs
     elevenlabs_api_key: str = ""

@@ -8,7 +8,6 @@ const MAX_EVENTS = 50;
 const THINKING_LINGER_MS = 6000;
 /* Which session states are worth a line under the sphere, and what it reads. */
 const SESSION_LABELS = { listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking' };
-const SECRET_KEY = 'gaia.tool_secret';
 const MAX_LINES = 40;
 const LATENCY_WINDOW = 10;
 const SPHERE_DEBOUNCE_MS = 150;
@@ -27,7 +26,6 @@ const el = {
   conversation: $('conversation'),
   sceneName: $('scene-name'), sceneDescription: $('scene-description'),
   sceneGrid: $('scene-grid'), sceneError: $('scene-error'),
-  secretForm: $('secret-form'), secret: $('secret'),
   thoughts: $('thoughts'), events: $('events'),
   status: $('status'), statusText: $('status-text'), statusThinking: $('status-thinking'),
   voiceControl: $('voice-control'), bargeToggle: $('barge-toggle'), voiceState: $('voice-state'),
@@ -126,15 +124,14 @@ function queueSphere(key, value) {
 async function sendSphere() {
   const body = pendingSphere;
   pendingSphere = {};
-  const secret = localStorage.getItem(SECRET_KEY) || '';
-  if (!secret) return showError('Enter the tool secret first.');
   try {
-    const response = await fetch('/tools/set_sphere', {
+    const response = await fetch('/dashboard/control/set_sphere', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Gaia-Tool-Secret': secret },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    if (response.status === 401) showError('Wrong tool secret.');
+    if (response.status === 401) showError('Not signed in — reload the page.');
+    else if (response.status === 403) showError('This browser was refused (cross-site request).');
     else if (!response.ok) showError('Could not set the sphere (' + response.status + ').');
     else showError('');
   } catch (err) {
@@ -371,17 +368,16 @@ function showError(message) {
 }
 
 async function setScene(name, button) {
-  const secret = localStorage.getItem(SECRET_KEY) || '';
-  if (!secret) return showError('Enter the tool secret first.');
   button.disabled = true;
   showError('');
   try {
-    const response = await fetch('/tools/set_scene', {
+    const response = await fetch('/dashboard/control/set_scene', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Gaia-Tool-Secret': secret },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ scene: name, transition_seconds: 2 }),
     });
-    if (response.status === 401) showError('Wrong tool secret.');
+    if (response.status === 401) showError('Not signed in — reload the page.');
+    else if (response.status === 403) showError('This browser was refused (cross-site request).');
     else if (!response.ok) showError('Could not set the scene (' + response.status + ').');
   } catch (err) {
     showError('Could not reach Gaia.');
@@ -490,14 +486,15 @@ async function loadConfig() {
 
 /* ---------- voice / interruption control ---------- */
 async function callVoice(body) {
-  const secret = localStorage.getItem(SECRET_KEY) || '';
-  const res = await fetch('/tools/voice', {
+  const res = await fetch('/dashboard/control/voice', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Gaia-Tool-Secret': secret },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error(String(res.status));
-  return res.json();
+  const status = await res.json();
+  if (status && status.error) showError('Voice: ' + status.error);
+  return status;
 }
 
 function paintVoice(status) {
@@ -514,7 +511,9 @@ function paintVoice(status) {
 }
 
 function voiceError(err, fallback) {
-  showError(err.message === '401' ? 'Enter the tool secret first.' : fallback);
+  if (err.message === '401') showError('Not signed in — reload the page.');
+  else if (err.message === '403') showError('This browser was refused (cross-site request).');
+  else showError(fallback);
 }
 
 async function refreshVoice() {
@@ -541,12 +540,7 @@ el.bargeToggle.addEventListener('change', async () => {
   }
 });
 
-el.secret.value = localStorage.getItem(SECRET_KEY) || '';
-el.secretForm.addEventListener('submit', (e) => {
-  e.preventDefault();
-  localStorage.setItem(SECRET_KEY, el.secret.value.trim());
-  showError('');
-  refreshVoice();
-});
+/* Clear a tool secret an earlier version of this page stored in the browser. */
+try { localStorage.removeItem('gaia.tool_secret'); } catch (err) { /* ignore */ }
 
 loadConfig().then(refreshSphere).then(connect).then(refreshVoice);

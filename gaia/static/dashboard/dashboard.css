@@ -189,30 +189,6 @@ h2 { font-size: 0.72rem; font-weight: 600; letter-spacing: 0.14em; text-transfor
 .scene-grid button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .scene-grid button:disabled { opacity: 0.45; cursor: progress; }
 
-.secret { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 18px; }
-.secret label { width: 100%; font-size: 0.72rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--ink-faint); }
-.secret input {
-  flex: 1 1 120px;
-  min-width: 0;
-  font: inherit;
-  font-size: 0.85rem;
-  padding: 8px 10px;
-  color: var(--ink);
-  background: #0c0f14;
-  border: 1px solid var(--panel-edge);
-  border-radius: 8px;
-}
-.secret button {
-  font: inherit;
-  font-size: 0.85rem;
-  padding: 8px 14px;
-  color: var(--bg);
-  background: var(--accent);
-  border: 0;
-  border-radius: 8px;
-  cursor: pointer;
-}
-
 .error { margin: 12px 0 0; color: var(--danger); font-size: 0.82rem; }
 
 /* ---------- logs ---------- */
