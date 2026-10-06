@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <title>Gaia Sophia — live</title>
+  <link rel="stylesheet" href="/static/shared/sphere.css">
   <link rel="stylesheet" href="/static/dashboard/dashboard.css">
 </head>
 <body>
@@ -40,13 +41,7 @@
 
   <section class="panel sphere-panel" aria-label="The sphere">
     <div class="sphere-stage">
-      <div class="sphere" id="sphere">
-        <div class="sphere-surface" id="sphere-surface" data-effect="solid" aria-hidden="true">
-          <i class="sphere-paint"></i>
-          <i class="sphere-flare"></i>
-          <i class="sphere-motes"></i>
-        </div>
-      </div>
+      <div class="sphere-mount" id="sphere"></div>
       <div class="sphere-state" id="sphere-state">–</div>
     </div>
     <div class="status" id="status" data-state="idle" hidden>
@@ -80,7 +75,13 @@
     </form>
     <p class="error" id="scene-error" hidden></p>
 
-    <div class="voice-control" id="voice-control" hidden>
+    <div class="voice-control" id="voice-control">
+      <h3>Voice</h3>
+      <div class="voice-row">
+        <button type="button" id="voice-start">Start</button>
+        <button type="button" id="voice-stop">Stop</button>
+        <span class="voice-status" id="voice-status">unknown</span>
+      </div>
       <label class="switch-row" for="barge-toggle">
         <span>Allow interruption
           <small id="voice-state"></small>
@@ -88,6 +89,47 @@
         <input type="checkbox" id="barge-toggle" role="switch">
       </label>
     </div>
+
+    <div class="sphere-controls" id="sphere-controls">
+      <h3>Sphere</h3>
+      <div class="ctl-row">
+        <label for="ctl-color">Color</label>
+        <input type="color" id="ctl-color" value="#ffffff">
+        <label for="ctl-color2">Color 2</label>
+        <input type="color" id="ctl-color2" value="#ffffff">
+      </div>
+      <div class="ctl-row">
+        <label for="ctl-effect">Effect</label>
+        <select id="ctl-effect">
+          <option>solid</option><option>breathe</option><option>fire</option>
+          <option>wave</option><option>sparkle</option><option>rainbow</option>
+        </select>
+      </div>
+      <div class="ctl-row">
+        <label for="ctl-brightness">Brightness</label>
+        <input type="range" id="ctl-brightness" min="0" max="1" step="0.01" value="1">
+      </div>
+      <div class="ctl-row">
+        <label for="ctl-speed">Speed</label>
+        <input type="range" id="ctl-speed" min="0" max="1" step="0.01" value="0.5">
+      </div>
+    </div>
+
+    <p class="links"><a href="/sphere">/sphere</a> <a href="/projection">/projection</a></p>
+  </section>
+
+  <section class="panel conversation-panel" aria-label="Conversation">
+    <h2>Conversation</h2>
+    <ul id="transcript"><li class="empty">Nobody has spoken yet.</li></ul>
+  </section>
+
+  <section class="panel latency-panel" aria-label="Latency">
+    <h2>Latency</h2>
+    <table class="latency" id="latency">
+      <thead><tr><th>ms</th><th>last</th><th>avg 10</th></tr></thead>
+      <tbody id="latency-body"><tr class="empty"><td colspan="3">No turn yet.</td></tr></tbody>
+    </table>
+    <p class="ignored"><span id="ignored-count">ignored: 0</span> <span id="ignored-last"></span></p>
   </section>
 
   <section class="panel log thoughts" aria-label="Thoughts">
@@ -102,6 +144,6 @@
 
 </main>
 
-<script src="/static/dashboard/dashboard.js"></script>
+<script type="module" src="/static/dashboard/dashboard.js"></script>
 </body>
 </html>

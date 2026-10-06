@@ -13,11 +13,13 @@ import math
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from gaia.config import Settings
+from gaia.conversation import timing
 from gaia.conversation.audio import FRAME_BYTES, FRAME_SAMPLES, SAMPLE_RATE
 from gaia.conversation.brain import BrainReply
 from gaia.conversation.stt import Transcript
@@ -722,4 +724,156 @@ async def test_speak_never_overwrites_a_live_playback(settings: Settings, bus: E
     assert second is not None and second is not first
     assert first.cancelled() or first.done()  # the first playback was stopped
 
+    await loop.stop()
+
+
+# ------------------------------------------------------- dropped segments
+
+
+def dropped(bus: EventBus) -> list[dict[str, Any]]:
+    """Every ``segment_dropped`` payload, in order."""
+    return [dict(e.data) for e in bus.history(200) if e.type == "segment_dropped"]
+
+
+@pytest.mark.parametrize(
+    ("stt", "reason", "extra"),
+    [
+        (FakeSTT(""), "empty", {}),
+        (FakeSTT("hm", confidence=0.9), "too_short", {"words": 1, "confidence": 0.9}),
+        (
+            FakeSTT("thanks for watching", confidence=0.21),
+            "low_confidence",
+            {"words": 3, "confidence": 0.21},
+        ),
+    ],
+)
+async def test_a_rejected_transcript_is_announced_without_its_text(
+    settings: Settings, bus: EventBus, stt: FakeSTT, reason: str, extra: dict[str, Any]
+) -> None:
+    loop, mic = loop_for(settings, bus, ONE_UTTERANCE, stt=stt)
+    await run_through(loop, mic)
+
+    [event] = dropped(bus)
+    assert event["reason"] == reason
+    assert event["duration_s"] > 0
+    for key, value in extra.items():
+        assert event[key] == value
+    assert set(event) <= {"reason", "duration_s", "words", "confidence", "ts"}
+    if stt.text:
+        assert stt.text not in str(event)
+
+
+async def test_a_heard_utterance_is_never_announced_as_dropped(
+    settings: Settings, bus: EventBus
+) -> None:
+    loop, mic = loop_for(settings, bus, ONE_UTTERANCE)
+    await run_through(loop, mic)
+    assert dropped(bus) == []
+
+
+async def test_a_segment_while_she_speaks_is_announced_as_busy(
+    settings: Settings, bus: EventBus
+) -> None:
+    clock = FakeClock()
+    loop, _player = await speaking_loop(settings, bus, clock)
+    for frame in [*tone(20), *silence(15)]:  # within the grace window: no barge-in
+        await loop.feed(frame)
+
+    events = dropped(bus)
+    assert [e["reason"] for e in events] == ["busy"]
+    assert events[0]["duration_s"] > 0
+    await loop.stop()
+
+
+async def test_the_reply_tail_is_announced_as_dropped_in_the_reopen_delay(
+    settings: Settings, bus: EventBus
+) -> None:
+    clock = FakeClock()
+    loop, player = await speaking_loop(settings, bus, clock)
+    player.done.set()
+    await loop._speaking
+    await loop.feed(silence(1)[0])
+    clock.advance(settings.mic_reopen_delay_s / 2)
+    for frame in [*tone(20), *silence(15)]:
+        await loop.feed(frame)
+
+    assert [e["reason"] for e in dropped(bus)] == ["reopen_delay"]
+    await loop.stop()
+
+
+# --------------------------------------------------- the _handling race
+
+
+async def test_a_new_turn_during_the_old_turns_callback_keeps_handling(
+    settings: Settings, bus: EventBus
+) -> None:
+    """Regression: the old turn's done-callback must not release the next turn."""
+    loop, _mic = loop_for(settings, bus, [])
+    await loop.start()
+
+    async def turn(text: str, on_sentence: Any = None) -> None:
+        return None
+
+    session = SimpleNamespace(turn=turn)
+    old = asyncio.create_task(loop._run_turn(session, "hi", timing.TurnTimer()))  # type: ignore[arg-type]
+    newer = asyncio.create_task(asyncio.Event().wait())
+
+    def next_turn_starts(_task: asyncio.Task[None]) -> None:
+        # Between the old turn's ``finally`` and its ``_turn_ended`` callback,
+        # the next utterance opens a turn of its own.
+        assert loop._handling is False and loop._turn_task is None
+        loop._handling = True
+        loop._turn_task = newer
+
+    old.add_done_callback(next_turn_starts)
+    old.add_done_callback(loop._turn_ended)
+    loop._turn_task = old
+    loop._handling = True
+    await old
+    await asyncio.sleep(0)
+
+    assert loop._handling is True
+    assert loop._turn_task is newer
+    newer.cancel()
+    await loop.stop()
+
+
+async def test_a_turn_cancelled_before_it_ran_releases_the_loop(
+    settings: Settings, bus: EventBus
+) -> None:
+    loop, _mic = loop_for(settings, bus, [])
+    await loop.start()
+
+    async def turn(text: str, on_sentence: Any = None) -> None:  # pragma: no cover
+        return None
+
+    session = SimpleNamespace(turn=turn)
+    task = asyncio.create_task(loop._run_turn(session, "hi", timing.TurnTimer()))  # type: ignore[arg-type]
+    task.add_done_callback(loop._turn_ended)
+    loop._turn_task = task
+    loop._handling = True
+    task.cancel()  # before its first step: its ``finally`` never runs
+    await asyncio.wait({task})
+    await asyncio.sleep(0)
+
+    assert loop._handling is False
+    assert loop._turn_task is None
+    await loop.stop()
+
+
+async def test_a_finished_turn_clears_its_own_task(settings: Settings, bus: EventBus) -> None:
+    loop, _mic = loop_for(settings, bus, [])
+    await loop.start()
+
+    async def turn(text: str, on_sentence: Any = None) -> None:
+        return None
+
+    session = SimpleNamespace(turn=turn)
+    task = asyncio.create_task(loop._run_turn(session, "hi", timing.TurnTimer()))  # type: ignore[arg-type]
+    loop._turn_task = task
+    loop._handling = True
+    await task
+
+    assert loop._turn_task is None
+    assert loop._handling is False
     await loop.stop()

@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from types import FrameType
+from typing import Any
 
+import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -19,6 +24,12 @@ from gaia.config import Settings, get_settings
 from gaia.runtime import build_runtime
 
 logger = logging.getLogger(__name__)
+
+#: Name of the file in ``data_dir`` that holds the running server's PID (read by ``stop.sh``).
+PID_FILE = "gaia-server.pid"
+
+#: Tool secrets that are as good as none.
+WEAK_TOOL_SECRETS = {"", "change-me"}
 
 
 def configure_logging(level: str) -> None:
@@ -63,6 +74,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     runtime = build_runtime(settings)
 
     app.state.runtime = runtime
+    #: Set by :class:`GaiaServer` on Ctrl-C/TERM so long-lived streams end at once.
+    app.state.stopping = False
     app.state.settings = runtime.settings
     app.state.registry = runtime.registry
     app.state.devices = runtime.devices
@@ -93,19 +106,52 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         await runtime.stop()
 
 
-def run() -> None:
-    """``gaia-server``: serve the app with uvicorn using the configured host/port."""
-    import uvicorn
+class GaiaServer(uvicorn.Server):
+    """A uvicorn server that tells the app it is stopping before it waits on it.
 
-    settings = get_settings()
-    configure_logging(settings.log_level)
-    uvicorn.run(
-        create_app(settings),
+    Open SSE streams (dashboard, ``/sphere``, ``/projection``) would otherwise
+    keep uvicorn in "Waiting for connections to close" — and the microphone
+    open — until the browser tab goes away.  The flag lets them end within
+    half a second; ``timeout_graceful_shutdown`` is the backstop.
+    """
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        state = getattr(self.config.app, "state", None)
+        if state is not None:
+            state.stopping = True
+        super().handle_exit(sig, frame)
+
+
+def server_config(app: Any, settings: Settings) -> uvicorn.Config:
+    """The uvicorn configuration ``gaia-server`` runs ``app`` with."""
+    return uvicorn.Config(
+        app,
         host=settings.host,
         port=settings.port,
         log_level=settings.log_level.strip().lower(),
         log_config=None,  # use our logging config; don't add uvicorn's handlers
+        timeout_graceful_shutdown=round(settings.shutdown_grace_s),
     )
+
+
+def run() -> None:
+    """``gaia-server``: serve the app with uvicorn using the configured host/port."""
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    if settings.tool_secret in WEAK_TOOL_SECRETS:
+        logger.warning(
+            "GAIA_TOOL_SECRET is unset or 'change-me' — anyone on the network can drive the tools"
+        )
+    server = GaiaServer(server_config(create_app(settings), settings))
+    pid_path = Path(settings.data_dir) / PID_FILE
+    try:
+        pid_path.parent.mkdir(parents=True, exist_ok=True)
+        pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        server.run()
+    finally:
+        with suppress(OSError):
+            if pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_path.unlink()
 
 
 if __name__ == "__main__":  # pragma: no cover - manual invocation

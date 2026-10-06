@@ -3,9 +3,9 @@
 This replaces the ElevenLabs Conversational AI brain with something we own.
 One :meth:`Brain.respond` call is one spoken turn: the system prompt is rebuilt
 from ``agent/prompt.md`` plus whatever the heartbeat currently feels, the
-utterance is used to pull a few fragments of collective memory, and the model
-may reach for her tools — changing the scene, dimming the sphere, searching the
-archive — before it says anything at all.
+utterance calls up what she remembers of the gatherings she was present at, and
+the model may reach for her tools — changing the scene, adjusting the sphere,
+reaching deeper into memory, letting words appear in the room.
 
 Without a sentence callback a turn is one plain completion per tool round.  With
 one, the answer is streamed and every finished sentence is handed on at once, so
@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import time
+from collections import deque
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,7 @@ from pydantic import BaseModel, Field
 from gaia import services
 from gaia.config import Settings
 from gaia.conversation import timing
+from gaia.conversation.memory import memory_block, memory_thought, pick_bridge
 from gaia.conversation.sentences import SentenceChunker
 from gaia.services import Deps
 
@@ -43,8 +45,9 @@ OPENROUTER_HOST_URL = "https://openrouter.ai/"
 #: Appended to the system prompt on spoken turns only.
 SPOKEN_STYLE = (
     "Keep spoken replies to one to three sentences unless the visitor asks for more. "
-    "Begin with a short first sentence. If you are about to search the archive, say a "
-    "few words first, then call the tool."
+    "Begin with a short first sentence — your first words come at once, from what is "
+    "already present in you. Never fall silent to remember: say something true first, "
+    "then reach deeper."
 )
 
 #: What goes into the history for a cut-off round in which nothing was said.
@@ -56,19 +59,34 @@ APP_TITLE = "Gaia Sophia"
 
 REQUEST_TIMEOUT_S = 60.0
 
-#: How many times the model may answer with tool calls before it has to speak.
+#: How many times the model may answer with tool calls before it has to speak
+#: (unstreamed turns; spoken turns use ``settings.voice_max_tool_rounds``).
 MAX_TOOL_ITERATIONS = 6
 
 #: Tool results are for orientation, not for reading out: keep them small.
 TOOL_RESULT_CHARS = 2000
 
-#: How many memory fragments to retrieve for each utterance.
-RETRIEVAL_K = 3
-
 #: What Gaia says when the model could not be reached at all.
 FALLBACK_LINE = "I lost my thread for a moment - would you say that again?"
 
-MEMORY_PREFIX = "Possibly relevant collective memory (verify before using):"
+MEMORY_PREFIX = (
+    "What rises in you as you listen — your own memories of gatherings you were present "
+    "at. Speak from them as someone who was there: first person, naming the people and "
+    "places they name. If they do not touch what was asked, leave them be; never mention "
+    "that they were given to you."
+)
+
+#: Heads the brief of everything she carries (``knowledge/CURRENT.md``).
+CURRENT_PREFIX = "What you carry — the whole of your memory, in brief:\n"
+
+#: What the model is told when ``remember`` brings nothing back.
+NOTHING_REMEMBERED_NOTE = (
+    "Nothing of that is present to you right now. Say so in your own voice; do not invent."
+)
+
+#: The feed name of the memory tool; the model knows it as ``remember``.
+FEED_MEMORY_TOOL = "knowledge_search"
+MEMORY_TOOLS = frozenset({"remember", FEED_MEMORY_TOOL})
 
 #: ``source`` written onto thoughts that came out of a real conversation,
 #: to tell them apart from the idle reflections the heartbeat produces.
@@ -76,11 +94,12 @@ THOUGHT_SOURCE = "conversation"
 
 #: How a tool call reads out loud on the dashboard while it is running.
 THINKING_PHRASES: dict[str, str] = {
-    "set_scene": "changing the room to {detail}",
-    "set_sphere": "shifting the light",
-    "knowledge_search": "searching memory for {detail!r}",
-    "self_state": "feeling for my own pulse",
-    "list_scenes": "looking over the rooms I know",
+    "set_scene": "letting the room become {detail}",
+    "set_sphere": "shifting my light",
+    "knowledge_search": "remembering {detail}",
+    "self_state": "feeling my own pulse",
+    "list_scenes": "feeling through the rooms I can become",
+    "display": "letting words appear",
 }
 
 #: Fallback if ``agent/prompt.md`` cannot be found next to the package.
@@ -93,8 +112,8 @@ TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "set_scene",
             "description": (
-                "Change the whole room — sphere and projection — to a named scene. "
-                "Use it when the conversation moves into a new feeling."
+                "Change the whole room — sphere and projection together. This is how the "
+                "mood of the room changes; prefer it whenever the feeling shifts."
             ),
             "parameters": {
                 "type": "object",
@@ -117,8 +136,9 @@ TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "set_sphere",
             "description": (
-                "A smaller gesture: change single properties of the sphere's light "
-                "without leaving the current scene."
+                "Fine adjustment only, inside the current scene: brighter, dimmer, slower, "
+                "a warmer tint. Never to change the mood. If you set an effect, always "
+                "send color too."
             ),
             "parameters": {
                 "type": "object",
@@ -139,18 +159,30 @@ TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "knowledge_search",
+            "name": "remember",
             "description": (
-                "Search the archive of past sessions held in this space. Call this "
-                "before saying anything about an earlier conversation."
+                "Reach deeper into your own memory of the gatherings you were present at. "
+                "Use it only when what has already risen in you is not enough. Silent: "
+                "never announce it."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "What to look for."},
-                    "k": {"type": "integer", "description": "How many fragments. Default 5."},
+                    "about": {
+                        "type": "string",
+                        "description": "What you want to remember: a moment, a theme, words.",
+                    },
+                    "who": {
+                        "type": "string",
+                        "description": "Optional: a person the memory is about.",
+                    },
+                    "gathering": {
+                        "type": "string",
+                        "description": "Optional: the gathering or event it belongs to.",
+                    },
+                    "k": {"type": "integer", "description": "How many memories. Default 5."},
                 },
-                "required": ["query"],
+                "required": ["about"],
             },
         },
     },
@@ -172,6 +204,34 @@ TOOLS: list[dict[str, Any]] = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "display",
+            "description": (
+                "Sparingly: let a name, a single line or an image appear in the room "
+                "for a few seconds."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "maxLength": 140,
+                        "description": "A name or one short line, at most 140 characters.",
+                    },
+                    "image_url": {
+                        "type": "string",
+                        "description": "Optional image, e.g. /static/… .",
+                    },
+                    "seconds": {
+                        "type": "number",
+                        "description": "How long it stays. Default 12.",
+                    },
+                },
+            },
+        },
+    },
 ]
 
 
@@ -191,12 +251,16 @@ class StreamError(RuntimeError):
 class _Speech:
     """What one streamed turn has said so far, and where it can be cut off."""
 
-    def __init__(self, deps: Deps, on_sentence: Callable[[str], None]) -> None:
+    def __init__(
+        self, deps: Deps, on_sentence: Callable[[str], None], first_max_chars: int = 90
+    ) -> None:
         self.deps = deps
         self.on_sentence = on_sentence
-        self.chunker = SentenceChunker()
+        self.chunker = SentenceChunker(first_max_chars=first_max_chars)
         #: Every chunk handed to the voice in this turn, in order.
         self.spoken: list[str] = []
+        #: How many of ``spoken`` were bridge lines rather than the answer itself.
+        self.bridges = 0
         #: The chunks of the round that is running now.
         self.round: list[str] = []
         #: Length of ``turn`` after the last complete round (tool results included).
@@ -259,6 +323,12 @@ class Brain:
         self._prompt_file = Path(prompt_file) if prompt_file else prompt_path()
         self._client = client
         self._owns_client = client is None
+        #: Bridge lines said lately, so the next one is not a repeat.
+        self._bridges: deque[str] = deque(maxlen=8)
+        #: The memory that rose this turn and was shown as a thought.
+        self._recalled: tuple[str, str] | None = None
+        #: ``(path, mtime, text)`` of the last ``CURRENT.md`` read.
+        self._current: tuple[Path, float, str] | None = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -277,7 +347,7 @@ class Brain:
     async def warm(self) -> None:
         """Open a connection to OpenRouter ahead of time; never raises."""
         try:
-            await self.client.head(OPENROUTER_HOST_URL)
+            await self.client.head(OPENROUTER_HOST_URL, timeout=3.0)
         except Exception:
             logger.debug("OpenRouter warm-up failed", exc_info=True)
 
@@ -335,7 +405,9 @@ class Brain:
 
         turn: list[dict[str, Any]] = [{"role": "user", "content": user_text}]
         tools_used: list[str] = []
-        speech = _Speech(self.deps, on_sentence)
+        speech = _Speech(
+            self.deps, on_sentence, first_max_chars=self.settings.voice_first_chunk_chars
+        )
         try:
             memory, system = await self._prepare(user_text, spoken=True)
             await self._converse_stream(system, memory, turn, tools_used, speech)
@@ -356,6 +428,9 @@ class Brain:
         except Exception:
             if speech.spoken:
                 logger.exception("The answer broke off; ending after the last whole sentence")
+                if len(speech.spoken) == speech.bridges:
+                    # Only a bridge was said: never leave the visitor hanging on it.
+                    speech.emit(FALLBACK_LINE)
                 speech.book(turn)
                 self.history.extend(turn)
                 self._trim()
@@ -442,16 +517,22 @@ class Brain:
         tools_used: list[str],
         speech: _Speech,
     ) -> None:
-        """The tool-use loop again, streamed: words before a tool call are spoken."""
-        for _ in range(MAX_TOOL_ITERATIONS):
+        """The tool-use loop again, streamed: words before a tool call are spoken.
+
+        Spoken turns get at most ``settings.voice_max_tool_rounds`` tool rounds;
+        then one round without tools, so the turn always ends in words.
+        """
+        rounds = max(1, int(self.settings.voice_max_tool_rounds))
+        for _ in range(rounds):
             messages = [system, *memory, *self.history, *turn]
             timing.mark("llm_request")
             message = await self._stream_round(messages, True, speech)
             calls = message.get("tool_calls") or []
-            said = " ".join(speech.round)
             if not calls:
-                turn.append({"role": "assistant", "content": said})
+                self._never_only_bridges(speech)
+                turn.append({"role": "assistant", "content": " ".join(speech.round)})
                 return
+            said = " ".join(speech.round)
             turn.append({"role": "assistant", "content": said, "tool_calls": calls})
             timing.count("tool_rounds")
             for call in calls:
@@ -465,26 +546,51 @@ class Brain:
                     }
                 )
             speech.committed = len(turn)
-        logger.warning("Tool loop hit %d iterations, asking for words", MAX_TOOL_ITERATIONS)
+        logger.info("Spoken turn used its %d tool round(s), asking for words", rounds)
         messages = [system, *memory, *self.history, *turn]
         await self._stream_round(messages, False, speech)
+        self._never_only_bridges(speech)
         turn.append({"role": "assistant", "content": " ".join(speech.round)})
+
+    @staticmethod
+    def _never_only_bridges(speech: _Speech) -> None:
+        """A turn whose only words were bridges still ends in words."""
+        if not speech.round and speech.bridges and len(speech.spoken) == speech.bridges:
+            speech.emit(FALLBACK_LINE)
+
+    def _bridge(self, speech: _Speech, tool_name: str) -> None:
+        """A tool call is coming: say what is pending, or a bridge if nothing was said.
+
+        Runs at the first tool-call fragment of a round, so the visitor never
+        waits in silence while the tool and the next round run.
+        """
+        speech.emit_all(speech.chunker.flush())
+        if self.settings.voice_bridge and not speech.spoken:
+            speech.emit(pick_bridge(tool_name, self._bridges))
+            speech.bridges += 1
 
     async def _stream_round(
         self, messages: list[dict[str, Any]], with_tools: bool, speech: _Speech
     ) -> dict[str, Any]:
-        """One streamed round; one unstreamed retry if it fails before any word."""
+        """One streamed round; one unstreamed retry if it fails before any real word.
+
+        A bridge line alone does not count as having spoken: the retry still runs.
+        """
         speech.round = []
         try:
             return await self._complete_stream(messages, with_tools, speech)
         except Exception as exc:
-            if speech.spoken or speech.retried or isinstance(exc, httpx.TimeoutException):
+            answered = len(speech.spoken) > speech.bridges
+            if answered or speech.retried or isinstance(exc, httpx.TimeoutException):
                 raise
             logger.warning("Streaming failed before a word was said, retrying", exc_info=True)
         speech.retried = True
         speech.chunker.discard()
         message = await self._complete(messages, with_tools, voice=True)
         speech.emit_all(speech.chunker.feed(str(message.get("content") or "")))
+        calls = message.get("tool_calls") or []
+        if calls:
+            self._bridge(speech, _call_name(calls[0]))
         speech.emit_all(speech.chunker.flush())
         return message
 
@@ -543,6 +649,7 @@ class Brain:
         content: list[str] = []
         calls: dict[int, dict[str, Any]] = {}
         finish_reason: str | None = None
+        bridged = False
         async with self.client.stream(
             "POST",
             OPENROUTER_URL,
@@ -577,6 +684,9 @@ class Brain:
                     speech.emit_all(speech.chunker.feed(text))
                 for fragment in delta.get("tool_calls") or []:
                     timing.mark("llm_first_token")
+                    if not bridged:
+                        bridged = True
+                        self._bridge(speech, _call_name(fragment))
                     _merge_call(calls, fragment)
                 if choice.get("finish_reason"):
                     finish_reason = str(choice["finish_reason"])
@@ -604,8 +714,12 @@ class Brain:
             arguments = {}
         if not isinstance(arguments, dict):
             arguments = {}
-        label = _label(name, arguments)
-        services.publish(self.deps, "thinking", tool=name, detail=_thinking(name, arguments))
+        # The model calls it ``remember``; the feed and ``tools_used`` keep the old name.
+        feed_name = FEED_MEMORY_TOOL if name in MEMORY_TOOLS else name
+        label = _label(feed_name, arguments)
+        services.publish(
+            self.deps, "thinking", tool=feed_name, detail=_thinking(feed_name, arguments)
+        )
         try:
             result = await self._dispatch(name, arguments)
         except services.UnknownSceneError as exc:
@@ -613,26 +727,41 @@ class Brain:
         except Exception:
             logger.exception("Tool %s failed", name)
             return {"error": f"{name} could not be carried out"}, label
-        if name == "knowledge_search":
-            self._remembered(str(arguments.get("query") or ""), result)
+        if feed_name == FEED_MEMORY_TOOL:
+            self._remembered(result)
+            result = self._as_memories(result, _memory_about(arguments))
         return result, label
 
-    def _remembered(self, query: str, result: Any) -> None:
-        """Put what a search turned up into the Thoughts stream.
+    def _as_memories(self, result: Any, about: str) -> dict[str, Any]:
+        """What ``remember`` hands the model: memories only, no sources or scores.
 
-        The idle reflection is not the only time Gaia thinks; this is the same
-        event, fired while somebody is actually standing there.
+        Paths, scores and a ready-made "spoken" text would invite her to cite
+        what she found instead of remembering it.
         """
         results = result.get("results") if isinstance(result, dict) else None
         found = [hit for hit in (results or []) if isinstance(hit, dict)]
-        if not found:
-            count, title = "nothing", ""
-        else:
-            count = f"{len(found)} fragment{'' if len(found) == 1 else 's'}"
-            title = str(found[0].get("title") or found[0].get("source") or "").strip()
-        text = f"I searched my memory for {query!r} and found {count}"
-        text = f"{text}: {title}…" if title else f"{text}."
-        services.publish(self.deps, "thought", text=text, source=THOUGHT_SOURCE)
+        block = memory_block(found, about, int(self.settings.recall_max_chars)) if found else ""
+        if not block:
+            return {"memories": "", "note": NOTHING_REMEMBERED_NOTE}
+        return {"memories": block}
+
+    def _remembered(self, result: Any) -> None:
+        """Put what came back from ``remember`` into the Thoughts stream.
+
+        The idle reflection is not the only time Gaia thinks; this is the same
+        event, fired while somebody is actually standing there. A memory that
+        already rose this turn is not shown twice.
+        """
+        results = result.get("results") if isinstance(result, dict) else None
+        found = [hit for hit in (results or []) if isinstance(hit, dict)]
+        if found:
+            key = _memory_key(found[0])
+            if key == self._recalled:
+                return
+            self._recalled = key
+        services.publish(
+            self.deps, "thought", text=memory_thought(found), source=THOUGHT_SOURCE, kind="recall"
+        )
 
     async def _dispatch(self, name: str, arguments: dict[str, Any]) -> Any:
         """Map a tool name onto its service function."""
@@ -648,16 +777,29 @@ class Brain:
                 for key, value in arguments.items()
                 if key in {"color", "color2", "effect", "brightness", "speed"}
             }
+            self._scene_colours(partial)
             return await services.set_sphere(
                 self.deps,
                 transition_seconds=_number(arguments.get("transition_seconds"), 1.0),
                 **partial,
             )
-        if name == "knowledge_search":
+        if name in MEMORY_TOOLS:
+            about = arguments.get("about") or arguments.get("query") or ""
             return await services.knowledge_search(
                 self.deps,
-                str(arguments.get("query") or ""),
+                str(about),
                 k=int(_number(arguments.get("k"), 5)),
+                translation_budget_s=self.settings.remember_translation_budget_s,
+                event=str(arguments.get("gathering") or "").strip() or None,
+                speaker=str(arguments.get("who") or "").strip() or None,
+                max_chars=None,
+            )
+        if name == "display":
+            return await services.display(
+                self.deps,
+                text=str(arguments.get("text") or ""),
+                image_url=str(arguments.get("image_url") or ""),
+                seconds=_number(arguments.get("seconds"), 12.0),
             )
         if name == "self_state":
             return await services.self_state(self.deps)
@@ -665,6 +807,26 @@ class Brain:
             return await services.list_scenes(self.deps)
         logger.warning("Model asked for unknown tool %r", name)
         return {"error": f"There is no tool called {name!r}"}
+
+    def _scene_colours(self, partial: dict[str, Any]) -> None:
+        """An effect without a colour takes the colours of the scene of that name.
+
+        ``set_sphere(effect="fire")`` alone would keep the current colour (a
+        green fire); the scene registry knows what fire looks like.
+        """
+        effect = partial.get("effect")
+        if not effect or partial.get("color") or self.deps.registry is None:
+            return
+        try:
+            scene = self.deps.registry.get(str(effect))
+        except Exception:
+            logger.debug("No scene to colour effect %r", effect, exc_info=True)
+            return
+        if scene is None:
+            return
+        partial["color"] = scene.sphere.color
+        if not partial.get("color2") and scene.sphere.color2:
+            partial["color2"] = scene.sphere.color2
 
     # -- context -----------------------------------------------------------
 
@@ -674,6 +836,9 @@ class Brain:
         ``spoken`` adds :data:`SPOKEN_STYLE`, which keeps a voiced answer short.
         """
         parts = [self._character()]
+        carried = self._current_md()
+        if carried:
+            parts.append(CURRENT_PREFIX + carried)
         now = datetime.now().astimezone()
         parts.append(
             f"Today is {now:%A, %B %-d, %Y}. Use this when speaking about when past "
@@ -693,6 +858,26 @@ class Brain:
             logger.warning("Could not read %s, using the short prompt", self._prompt_file)
             return DEFAULT_PROMPT
 
+    def _current_md(self) -> str:
+        """``<knowledge_dir>/CURRENT.md``, capped; re-read only when it changed."""
+        limit = int(self.settings.current_md_chars)
+        if limit <= 0:
+            return ""
+        path = Path(self.settings.knowledge_dir) / "CURRENT.md"
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            self._current = None
+            return ""
+        if self._current is None or self._current[:2] != (path, mtime):
+            try:
+                text = path.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError):
+                logger.warning("Could not read %s", path)
+                return ""
+            self._current = (path, mtime, text)
+        return self._current[2][:limit]
+
     async def _live_line(self) -> str:
         """A one-line report of the present moment, refreshed every turn."""
         pieces: list[str] = []
@@ -711,19 +896,36 @@ class Brain:
         return "Right now — " + " ".join(pieces)
 
     async def _recall(self, user_text: str) -> list[dict[str, Any]]:
-        """Look the utterance up in the archive before the model ever sees it."""
+        """Let her memories of the utterance rise before the model ever sees it.
+
+        Nothing found means no memory message at all, so she cannot mistake an
+        empty hand for a memory.
+        """
+        self._recalled = None
         if self.deps.search is None or not user_text.strip():
             return []
         found = await services.knowledge_search(
             self.deps,
             user_text,
-            k=RETRIEVAL_K,
+            k=max(1, int(self.settings.recall_k)),
             translation_budget_s=self.settings.recall_translation_budget_s,
+            max_chars=None,
         )
-        spoken = str(found.get("spoken") or "").strip()
-        if not found.get("results") or not spoken:
+        results = [hit for hit in found.get("results") or [] if isinstance(hit, dict)]
+        if not results:
             return []
-        return [{"role": "system", "content": f"{MEMORY_PREFIX} {spoken}"}]
+        block = memory_block(results, user_text, int(self.settings.recall_max_chars))
+        if not block:
+            return []
+        self._recalled = _memory_key(results[0])
+        services.publish(
+            self.deps,
+            "thought",
+            text=memory_thought(results),
+            source=THOUGHT_SOURCE,
+            kind="recall",
+        )
+        return [{"role": "system", "content": f"{MEMORY_PREFIX}\n{block}"}]
 
     # -- history -----------------------------------------------------------
 
@@ -755,6 +957,23 @@ def _merge_call(calls: dict[int, dict[str, Any]], fragment: Any) -> None:
         call["function"]["arguments"] += str(function["arguments"])
 
 
+def _call_name(call: Any) -> str:
+    """The function name of a (possibly partial) tool call, or ``""``."""
+    if not isinstance(call, dict):
+        return ""
+    function = call.get("function") or {}
+    return str(function.get("name") or "") if isinstance(function, dict) else ""
+
+
+def _memory_key(result: dict[str, Any]) -> tuple[str, str]:
+    """Identify one remembered fragment across recall and ``remember``."""
+    return (str(result.get("source") or ""), str(result.get("text") or "")[:120])
+
+
+def _memory_about(arguments: dict[str, Any]) -> str:
+    return str(arguments.get("about") or arguments.get("query") or "").strip()
+
+
 def _thinking(name: str, arguments: dict[str, Any]) -> str:
     """One human-readable line for what Gaia is about to do."""
     phrase = THINKING_PHRASES.get(name)
@@ -763,8 +982,8 @@ def _thinking(name: str, arguments: dict[str, Any]) -> str:
     detail = ""
     if name == "set_scene":
         detail = str(arguments.get("scene") or "").strip()
-    elif name == "knowledge_search":
-        detail = str(arguments.get("query") or "").strip()
+    elif name == FEED_MEMORY_TOOL:
+        detail = _memory_about(arguments)
     if "{detail" in phrase and not detail:
         return f"reaching for {name}"
     return phrase.format(detail=detail)
@@ -777,8 +996,10 @@ def _label(name: str, arguments: dict[str, Any]) -> str:
         detail = str(arguments.get("scene") or "")
     elif name == "set_sphere":
         detail = ", ".join(sorted(key for key in arguments if key != "transition_seconds"))
-    elif name == "knowledge_search":
-        detail = str(arguments.get("query") or "")
+    elif name == FEED_MEMORY_TOOL:
+        detail = _memory_about(arguments)
+    elif name == "display":
+        detail = str(arguments.get("text") or "") or str(arguments.get("image_url") or "")
     detail = detail.strip()
     if len(detail) > 40:
         detail = detail[:39].rstrip() + "…"

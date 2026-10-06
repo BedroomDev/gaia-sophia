@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import inspect
 import logging
+import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -162,16 +164,17 @@ async def current_state(deps: Deps) -> dict[str, Any]:
     return {**state, "vitals": await vitals(deps)}
 
 
-def _accepts_budget(method: Any) -> bool:
-    """Whether a search method takes ``translation_budget_s`` (by name or ``**kwargs``)."""
+def _accepts(method: Any, name: str) -> bool:
+    """Whether ``method`` takes a keyword ``name`` (by name or through ``**kwargs``)."""
     try:
         parameters = inspect.signature(method).parameters.values()
     except (TypeError, ValueError):
         return False
-    return any(
-        p.name == "translation_budget_s" or p.kind is inspect.Parameter.VAR_KEYWORD
-        for p in parameters
-    )
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
+
+
+#: Chunk metadata handed back with every result (empty when the chunk lacks it).
+RESULT_META = ("date", "event", "location", "speakers", "section", "kind")
 
 
 async def knowledge_search(
@@ -179,31 +182,57 @@ async def knowledge_search(
     query: str = "",
     k: int = 5,
     translation_budget_s: float | None = None,
+    *,
+    event: str | None = None,
+    speaker: str | None = None,
+    kind: str | None = None,
+    max_chars: int | None = MAX_RESULT_CHARS,
 ) -> dict[str, Any]:
-    """Search the collective memory of past sessions."""
+    """Search the collective memory of past sessions.
+
+    ``event``, ``speaker`` and ``kind`` narrow the search when the search
+    implementation understands filters; otherwise they are ignored.
+    ``max_chars`` caps each result's text (``None``: the whole chunk).
+    """
     search = deps.search
     if search is None:
         return {"results": [], "spoken": NO_KNOWLEDGE}
-    try:
-        if translation_budget_s is None or not _accepts_budget(search.search):
-            hits = await search.search(query, k=k)
+    options: dict[str, Any] = {}
+    if translation_budget_s is not None and _accepts(search.search, "translation_budget_s"):
+        options["translation_budget_s"] = translation_budget_s
+    if (event or speaker or kind) and _accepts(search.search, "filters"):
+        try:
+            from gaia.rag.search import SearchFilters
+        except ImportError:  # pragma: no cover - rag is a hard dependency in practice
+            pass
         else:
-            hits = await search.search(query, k=k, translation_budget_s=translation_budget_s)
+            options["filters"] = SearchFilters(
+                event=event or None, speaker=speaker or None, kind=kind or None
+            )
+    try:
+        hits = await search.search(query, k=k, **options)
     except Exception:
         logger.exception("Knowledge search failed for %r", query)
         return {"results": [], "spoken": NO_KNOWLEDGE}
     return {
-        "results": [
-            {
-                "text": hit.text[:MAX_RESULT_CHARS],
-                "source": hit.source,
-                "title": hit.title,
-                "score": hit.score,
-            }
-            for hit in hits
-        ],
+        "results": [_result(hit, max_chars) for hit in hits],
         "spoken": format_hits(hits),
     }
+
+
+def _result(hit: Any, max_chars: int | None = MAX_RESULT_CHARS) -> dict[str, Any]:
+    """One hit as a small dict: text, where it came from, and when and who."""
+    meta = getattr(hit, "meta", None) or {}
+    result: dict[str, Any] = {
+        "text": hit.text if max_chars is None else hit.text[:max_chars],
+        "source": hit.source,
+        "title": hit.title,
+        "score": hit.score,
+    }
+    for name in RESULT_META:
+        value = meta.get(name)
+        result[name] = "" if value is None else value
+    return result
 
 
 async def self_state(deps: Deps) -> dict[str, Any]:
@@ -220,6 +249,74 @@ async def self_state(deps: Deps) -> dict[str, Any]:
         "vitals": await vitals(deps),
         "scene": deps.orchestrator.state() if deps.orchestrator else None,
     }
+
+
+#: Longest text :func:`display` puts into the room.
+DISPLAY_MAX_CHARS = 280
+DISPLAY_MIN_S = 3.0
+DISPLAY_MAX_S = 120.0
+NOTHING_TO_DISPLAY = "Nothing to display: give text, an allowed image_url, or clear."
+
+
+def allowed_image_url(deps: Deps, url: str) -> str:
+    """``url`` if it may be shown in the room, else ``""``.
+
+    Only images served from ``/static/…`` or from a host listed in
+    ``settings.display_image_hosts`` (comma-separated) pass, so words a visitor
+    says can never make the room load an arbitrary address.
+    """
+    url = str(url or "").strip()
+    if not url or any(ch.isspace() or ch == "\\" for ch in url):
+        return ""
+    if url.startswith("/static/"):
+        path = url.split("?", 1)[0].split("#", 1)[0]
+        return "" if ".." in path.split("/") else url
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return ""
+    raw = str(getattr(deps.settings, "display_image_hosts", "") or "")
+    hosts = {host.strip().lower() for host in raw.split(",") if host.strip()}
+    return url if parsed.hostname.lower() in hosts else ""
+
+
+async def display(
+    deps: Deps,
+    text: str = "",
+    image_url: str = "",
+    seconds: float = 12.0,
+    clear: bool = False,
+) -> dict[str, Any]:
+    """Let a name, a line or an image appear in the room for a while.
+
+    Publishes ``display {id, text, image_url, seconds, clear}``. An image from
+    outside the allow-list is dropped; with nothing left to show (and no
+    ``clear``) nothing is published.
+    """
+    shown = " ".join(str(text or "").split())[:DISPLAY_MAX_CHARS]
+    url = allowed_image_url(deps, image_url)
+    try:
+        duration = float(seconds)
+    except (TypeError, ValueError):
+        duration = 12.0
+    if duration != duration:  # NaN
+        duration = 12.0
+    duration = min(DISPLAY_MAX_S, max(DISPLAY_MIN_S, duration))
+    clear = bool(clear)
+    if not shown and not url and not clear:
+        return {"ok": False, "error": NOTHING_TO_DISPLAY}
+    shown_id = uuid.uuid4().hex[:12]
+    publish(deps, "display", id=shown_id, text=shown, image_url=url, seconds=duration, clear=clear)
+    result: dict[str, Any] = {
+        "ok": True,
+        "id": shown_id,
+        "text": shown,
+        "image_url": url,
+        "seconds": duration,
+        "clear": clear,
+    }
+    if image_url and not url:
+        result["image_dropped"] = True
+    return result
 
 
 def format_hits(hits: list[Any]) -> str:

@@ -11,10 +11,11 @@ from pathlib import Path
 
 import pytest
 
+from gaia.rag.chunker import Chunk
 from gaia.rag.embedder import HashEmbedder
 from gaia.rag.ingest import Ingestor
 from gaia.rag.search import KnowledgeSearch, format_for_speech
-from gaia.rag.store import ChromaStore, Hit
+from gaia.rag.store import CONVERSATIONS_COLLECTION, ChromaStore, Hit
 
 DOCUMENT = "summer_circle.md"
 
@@ -101,3 +102,65 @@ async def test_format_for_speech_respects_budget(search: KnowledgeSearch) -> Non
     assert len(spoken) <= 300
     assert "#" not in spoken
     assert format_for_speech([], max_chars=300) == ""
+
+
+# ------------------------------------------------------------ store additions
+
+
+async def test_query_fills_the_chunk_id(search: KnowledgeSearch) -> None:
+    hits = await search.search("ocean", k=3)
+    assert hits
+    assert all(hit.id.startswith(f"{DOCUMENT}#") for hit in hits)
+    assert all(hit.rank == hit.score for hit in hits)
+
+
+async def test_store_get_keeps_the_order_and_skips_unknown(search: KnowledgeSearch) -> None:
+    store = search.store
+    ids = [hit.id for hit in store.iter_chunks()]
+    assert len(ids) == store.count() >= 2
+    wanted = [ids[1], "nope#9", ids[0]]
+    hits = store.get(wanted)
+    assert [hit.id for hit in hits] == [ids[1], ids[0]]
+    assert all(hit.text and hit.source == DOCUMENT and hit.score == 0.0 for hit in hits)
+    assert store.get([]) == []
+
+
+async def test_iter_chunks_pages_through_everything(search: KnowledgeSearch) -> None:
+    store = search.store
+    everything = [hit.id for hit in store.iter_chunks()]
+    paged = [hit.id for hit in store.iter_chunks(page=1)]
+    assert sorted(paged) == sorted(everything)
+    assert len(set(paged)) == store.count()
+
+
+async def test_revision_moves_on_writes(tmp_path: Path) -> None:
+    store = ChromaStore(tmp_path / "chroma")
+    embedder = HashEmbedder(dim=64)
+    assert store.revision == 0
+    chunk = Chunk(text="a quiet circle", index=0, source="q.md")
+    store.upsert([chunk], await embedder.embed([chunk.text]))
+    assert store.revision == 1
+    store.upsert([], [])
+    assert store.revision == 1
+    store.delete_by_source("missing.md")
+    assert store.revision == 1  # nothing removed, nothing to rebuild
+    store.delete_by_source("q.md")
+    assert store.revision == 2
+    assert store.count() == 0
+    store.delete_by_source("q.md")
+    assert store.revision == 2
+
+
+async def test_sibling_shares_the_client(tmp_path: Path) -> None:
+    store = ChromaStore(tmp_path / "chroma")
+    talks = store.sibling(CONVERSATIONS_COLLECTION)
+    assert talks._client is store._client
+    assert talks.collection_name == "gaia_conversations"
+    assert talks.persist_dir == store.persist_dir
+    embedder = HashEmbedder(dim=64)
+    chunk = Chunk(text="a visitor said hello", index=0, source="conversations/v.md")
+    talks.upsert([chunk], await embedder.embed([chunk.text]))
+    assert talks.count() == 1
+    assert store.count() == 0
+    assert talks.revision == 1
+    assert store.revision == 0

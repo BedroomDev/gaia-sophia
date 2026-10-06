@@ -1,5 +1,6 @@
 /* Gaia Sophia dashboard — reads /heartbeat/stream and paints what it hears. */
-'use strict';
+import { connectFeed } from '/static/shared/feed.js';
+import { createSphere } from '/static/shared/sphere.js';
 
 const MAX_THOUGHTS = 20;
 const MAX_EVENTS = 50;
@@ -8,17 +9,17 @@ const THINKING_LINGER_MS = 6000;
 /* Which session states are worth a line under the sphere, and what it reads. */
 const SESSION_LABELS = { listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking' };
 const SECRET_KEY = 'gaia.tool_secret';
-const RECONNECT_MIN_MS = 1000;
-const RECONNECT_MAX_MS = 30000;
-/* Sphere effects the dashboard can draw; anything else is shown as solid. */
-const EFFECTS = ['solid', 'breathe', 'fire', 'wave', 'sparkle', 'rainbow'];
-const FADE_DEFAULT_S = 1;
-const FADE_MAX_S = 20;
+const MAX_LINES = 40;
+const LATENCY_WINDOW = 10;
+const SPHERE_DEBOUNCE_MS = 150;
+/* The turn_latency fields worth a row, in the order a turn spends them. */
+const LATENCY_FIELDS = ['first_audio_ms', 'endpoint_ms', 'stt_ms', 'recall_ms', 'llm_ttft_ms',
+  'first_sentence_ms', 'tts_ttfa_ms', 'tool_rounds'];
 
 const $ = (id) => document.getElementById(id);
 const el = {
   conn: $('conn'), connText: $('conn-text'),
-  sphere: $('sphere'), sphereSurface: $('sphere-surface'), sphereState: $('sphere-state'),
+  sphereMount: $('sphere'), sphereState: $('sphere-state'),
   bpm: $('bpm'), mood: $('mood'), phase: $('phase'),
   energyBar: $('energy-bar'), energyValue: $('energy-value'),
   attentionBar: $('attention-bar'), attentionValue: $('attention-value'),
@@ -30,16 +31,20 @@ const el = {
   thoughts: $('thoughts'), events: $('events'),
   status: $('status'), statusText: $('status-text'), statusThinking: $('status-thinking'),
   voiceControl: $('voice-control'), bargeToggle: $('barge-toggle'), voiceState: $('voice-state'),
+  voiceStart: $('voice-start'), voiceStop: $('voice-stop'), voiceStatus: $('voice-status'),
+  ctlColor: $('ctl-color'), ctlColor2: $('ctl-color2'), ctlEffect: $('ctl-effect'),
+  ctlBrightness: $('ctl-brightness'), ctlSpeed: $('ctl-speed'),
+  transcript: $('transcript'), latencyBody: $('latency-body'),
+  ignoredCount: $('ignored-count'), ignoredLast: $('ignored-last'),
 };
 
 let scenes = [];          // [{name, description, tags}]
 let currentScene = null;
-let breathBpm = 48;       // drives the ambient glow between beats
-let breathPhase = 0;
-let source = null;
-let retryMs = RECONNECT_MIN_MS;
 let thinkingTimer = null;
 let seededThought = false;
+let liveLine = null;      // the Gaia line still being spoken
+let ignored = 0;
+const latencyHistory = [];
 
 /* ---------- formatting ---------- */
 
@@ -70,71 +75,82 @@ function ago(seconds) {
 
 /* ---------- the sphere ---------- */
 
-/** [r, g, b] from '#rrggbb' or a computed 'rgb(r, g, b)'; null if neither. */
-function rgbOf(color) {
-  const hex = /^#?([0-9a-f]{6})$/i.exec(color || '');
-  if (hex) {
-    const n = parseInt(hex[1], 16);
-    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-  }
-  const rgb = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i.exec(color || '');
-  return rgb ? rgb.slice(1, 4).map(Number) : null;
-}
-
-function darken(color, factor) {
-  const rgb = rgbOf(color);
-  if (!rgb) return '#101418';
-  return 'rgb(' + rgb.map((v) => Math.round(Math.min(255, v * factor))).join(',') + ')';
-}
-
-/** A 0..1 number, or the fallback when the field is missing. */
-const unit = (v, fallback) => (typeof v === 'number' && isFinite(v) ? Math.max(0, Math.min(1, v)) : fallback);
+/* The drawing lives in /static/shared/sphere.js; these are thin wrappers. */
+const sphere = createSphere(el.sphereMount);
+el.sphereSurface = sphere.el.querySelector('.sphere-surface');
+el.sphereSurface.id = 'sphere-surface';
 
 /** How long the next colour/brightness change takes to fade in (transition_s). */
 function setFade(seconds) {
-  const s = Number(seconds);
-  const fade = seconds == null || !isFinite(s) ? FADE_DEFAULT_S : Math.max(0, Math.min(FADE_MAX_S, s));
-  el.sphereSurface.style.setProperty('--sphere-fade', fade + 's');
+  sphere.setFade(seconds);
 }
 
-/** The full sphere state: colours, effect, tempo and brightness — CSS does the drawing. */
-function paintSphere(sphere) {
-  if (!sphere || !sphere.color) return;
-  const outer = sphere.color2 || darken(sphere.color, 0.35);
-  const effect = EFFECTS.includes(sphere.effect) ? sphere.effect : 'solid';
-  const level = unit(sphere.brightness, 0.7);
-  const surface = el.sphereSurface.style;
-  surface.setProperty('--sphere-c1', sphere.color);
-  surface.setProperty('--sphere-c2', outer);
-  surface.setProperty('--sphere-level', String(level));
-  surface.setProperty('--sphere-speed', String(unit(sphere.speed, 0.5)));
-  el.sphereSurface.dataset.effect = effect;
-  el.sphere.dataset.color = sphere.color;
-  el.sphereState.textContent = effect + ' · ' + pct(level) + '%';
+/** The full sphere state: colours, effect, tempo and brightness. */
+function paintSphere(state) {
+  const drawn = sphere.paint(state);
+  if (drawn) el.sphereState.textContent = drawn.effect + ' · ' + pct(drawn.level) + '%';
+  syncControls(state);
 }
 
-/** One heartbeat: scale up fast, ease back down (CSS owns the timing). */
+/* ---------- sphere controls ---------- */
+
+const HEX = /^#[0-9a-f]{6}$/i;
+const controlKeys = [
+  ['color', () => el.ctlColor], ['color2', () => el.ctlColor2], ['effect', () => el.ctlEffect],
+  ['brightness', () => el.ctlBrightness], ['speed', () => el.ctlSpeed],
+];
+
+/** The controls follow the sphere, except the one being dragged right now. */
+function syncControls(state) {
+  if (!state) return;
+  controlKeys.forEach(([key, get]) => {
+    const input = get();
+    const value = state[key];
+    if (value == null || document.activeElement === input) return;
+    if (input.type === 'color' && !HEX.test(String(value))) return;
+    input.value = String(value);
+  });
+}
+
+let pendingSphere = {};
+let sphereTimer = null;
+
+/** Collect changed fields for 150 ms, then send them in one set_sphere call. */
+function queueSphere(key, value) {
+  pendingSphere[key] = value;
+  clearTimeout(sphereTimer);
+  sphereTimer = setTimeout(sendSphere, SPHERE_DEBOUNCE_MS);
+}
+
+async function sendSphere() {
+  const body = pendingSphere;
+  pendingSphere = {};
+  const secret = localStorage.getItem(SECRET_KEY) || '';
+  if (!secret) return showError('Enter the tool secret first.');
+  try {
+    const response = await fetch('/tools/set_sphere', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Gaia-Tool-Secret': secret },
+      body: JSON.stringify(body),
+    });
+    if (response.status === 401) showError('Wrong tool secret.');
+    else if (!response.ok) showError('Could not set the sphere (' + response.status + ').');
+    else showError('');
+  } catch (err) {
+    showError('Could not reach Gaia.');
+  }
+}
+
+controlKeys.forEach(([key, get]) => {
+  const input = get();
+  input.addEventListener('input', () => {
+    queueSphere(key, input.type === 'range' ? Number(input.value) : input.value);
+  });
+});
+
+/** One heartbeat. */
 function pulse() {
-  el.sphere.classList.add('beat');
-  setTimeout(() => el.sphere.classList.remove('beat'), 80);
-}
-
-/** Ambient breathing glow — roughly one breath per four beats. */
-let lastFrame = performance.now();
-function breathe(now) {
-  const dt = Math.min(0.1, (now - lastFrame) / 1000);
-  lastFrame = now;
-  breathPhase = (breathPhase + dt * (breathBpm / 240)) % 1;
-  const wave = (Math.sin(breathPhase * Math.PI * 2) + 1) / 2;
-  // Follow the colour and brightness mid-fade; the default brightness (0.7) keeps the old glow.
-  const surface = getComputedStyle(el.sphereSurface);
-  const color = surface.getPropertyValue('--sphere-c1').trim() || el.sphere.dataset.color || '#2E8B57';
-  const level = parseFloat(surface.getPropertyValue('--sphere-level'));
-  const gain = 0.25 + (isNaN(level) ? 0.7 : level) * 1.07;
-  el.sphere.style.boxShadow =
-    '0 0 ' + ((34 + wave * 62) * gain).toFixed(0) + 'px ' + ((2 + wave * 16) * gain).toFixed(0) + 'px ' +
-    darken(color, Math.min(1, (0.28 + wave * 0.42) * gain));
-  requestAnimationFrame(breathe);
+  sphere.pulse();
 }
 
 /* ---------- what she is doing right now ---------- */
@@ -190,7 +206,7 @@ function renderVitals(v) {
   el.beats.textContent = v.beats;
   el.conversation.dataset.on = String(!!v.in_conversation);
   el.conversation.textContent = v.in_conversation ? 'in conversation' : 'alone';
-  breathBpm = v.bpm || breathBpm;
+  sphere.setBpm(v.bpm);
 }
 
 function renderScene(name) {
@@ -244,6 +260,7 @@ function summarise(type, d) {
   if (type === 'thinking') return d.detail || d.tool || '';
   if (type === 'session_state') return d.state || '';
   if (type === 'error') return d.detail || '';
+  if (type === 'display') return d.clear ? 'clear' : (d.text || d.image_url || '') + (d.seconds != null ? ' · ' + d.seconds + 's' : '');
   const keys = Object.keys(d).filter((k) => k !== 'ts');
   return keys.map((k) => k + '=' + d[k]).join(' ');
 }
@@ -260,6 +277,89 @@ function addEvent(type, d) {
   detail.textContent = summarise(type, d);
   li.append(time, kind, detail);
   prepend(el.events, li, MAX_EVENTS);
+}
+
+/* ---------- conversation ---------- */
+
+function transcriptLine(who) {
+  const empty = el.transcript.querySelector('.empty');
+  if (empty) empty.remove();
+  const li = document.createElement('li');
+  li.dataset.who = who;
+  const label = document.createElement('span');
+  label.className = 'who';
+  label.textContent = who === 'gaia' ? 'Gaia' : 'Visitor';
+  const text = document.createElement('span');
+  text.className = 'text';
+  li.append(label, text);
+  el.transcript.append(li);
+  while (el.transcript.children.length > MAX_LINES) el.transcript.removeChild(el.transcript.firstChild);
+  el.transcript.scrollTop = el.transcript.scrollHeight;
+  return li;
+}
+
+function lineText(li) { return li.querySelector('.text'); }
+
+function onUserUtterance(d) {
+  if (liveLine) { liveLine.dataset.live = 'false'; liveLine = null; }
+  lineText(transcriptLine('visitor')).textContent = d.text || '';
+}
+
+/** Deltas pile onto the line she is speaking. */
+function onAgentDelta(d) {
+  if (!liveLine) { liveLine = transcriptLine('gaia'); liveLine.dataset.live = 'true'; }
+  const text = lineText(liveLine);
+  text.textContent = (text.textContent ? text.textContent + ' ' : '') + (d.text || '');
+  el.transcript.scrollTop = el.transcript.scrollHeight;
+}
+
+/** The final text replaces whatever the deltas built; `interrupted` is marked. */
+function onAgentUtterance(d) {
+  const li = liveLine || transcriptLine('gaia');
+  liveLine = null;
+  li.dataset.live = 'false';
+  lineText(li).textContent = d.text || '';
+  li.querySelectorAll('.flag').forEach((f) => f.remove());
+  if (d.interrupted) {
+    const flag = document.createElement('span');
+    flag.className = 'flag';
+    flag.textContent = 'interrupted';
+    li.append(flag);
+  }
+  el.transcript.scrollTop = el.transcript.scrollHeight;
+}
+
+/* ---------- latency and ignored segments ---------- */
+
+const ms = (v) => (typeof v === 'number' ? String(Math.round(v)) : '–');
+
+function renderLatency() {
+  el.latencyBody.replaceChildren();
+  const last = latencyHistory[latencyHistory.length - 1];
+  LATENCY_FIELDS.forEach((field) => {
+    const values = latencyHistory.map((t) => t[field]).filter((v) => typeof v === 'number');
+    const avg = values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
+    const tr = document.createElement('tr');
+    [field.replace(/_ms$/, ''), ms(last[field]), ms(avg)].forEach((cell) => {
+      const td = document.createElement('td');
+      td.textContent = cell;
+      tr.append(td);
+    });
+    el.latencyBody.append(tr);
+  });
+}
+
+function onTurnLatency(d) {
+  latencyHistory.push(d);
+  if (latencyHistory.length > LATENCY_WINDOW) latencyHistory.shift();
+  renderLatency();
+}
+
+function onSegmentDropped(d) {
+  ignored += 1;
+  el.ignoredCount.textContent = 'ignored: ' + ignored;
+  const secs = typeof d.duration_s === 'number' ? d.duration_s.toFixed(1) + 's' : '–';
+  el.ignoredLast.textContent = 'last: ' + (d.reason || '?') + ' · ' + secs;
 }
 
 /* ---------- scene buttons ---------- */
@@ -310,59 +410,53 @@ function setConnection(state, text) {
   el.connText.textContent = text;
 }
 
+/** The feed hands handlers parsed payloads; this keeps the addEventListener spelling. */
+const stream = {
+  addEventListener(type, fn) { feed.on(type, fn); },
+};
+let feed = null;
+
 function connect() {
-  setConnection('connecting', 'connecting…');
-  source = new EventSource('/heartbeat/stream');
+  feed = connectFeed({ onStatus: setConnection });
 
-  source.addEventListener('open', () => {
-    retryMs = RECONNECT_MIN_MS;
-    setConnection('live', 'live');
-  });
-  source.addEventListener('error', () => {
-    source.close();
-    setConnection('down', 'reconnecting in ' + Math.round(retryMs / 1000) + 's');
-    setTimeout(connect, retryMs);
-    retryMs = Math.min(RECONNECT_MAX_MS, retryMs * 2);
-  });
-
-  source.addEventListener('beat', (e) => {
-    const d = JSON.parse(e.data) || {};
-    if (d.bpm) { el.bpm.textContent = Math.round(d.bpm); breathBpm = d.bpm; }
+  stream.addEventListener('beat', (d) => {
+    if (d.bpm) { el.bpm.textContent = Math.round(d.bpm); sphere.setBpm(d.bpm); }
     if (d.beats != null) el.beats.textContent = d.beats;
     pulse();
   });
-  source.addEventListener('vitals', (e) => renderVitals(JSON.parse(e.data)));
-  source.addEventListener('session_state', (e) => {
-    const d = JSON.parse(e.data) || {};
+  stream.addEventListener('vitals', (d) => renderVitals(d));
+  stream.addEventListener('session_state', (d) => {
     renderSessionState(d.state);
     addEvent('session_state', d);
-    if (el.voiceControl.hidden) refreshVoice();
+    if (!el.voiceStatus.textContent.startsWith('running')) refreshVoice();
   });
-  source.addEventListener('thinking', (e) => {
-    const d = JSON.parse(e.data) || {};
+  stream.addEventListener('thinking', (d) => {
     showThinking(d);
     addEvent('thinking', d);
   });
-  source.addEventListener('thought', (e) => {
-    const d = JSON.parse(e.data) || {};
+  stream.addEventListener('thought', (d) => {
     addThought(d);
     addEvent('thought', d);
   });
-  source.addEventListener('scene_changed', (e) => {
-    const d = JSON.parse(e.data) || {};
+  stream.addEventListener('scene_changed', (d) => {
     renderScene(d.scene);
     addEvent('scene_changed', d);
     setFade(d.transition_s);
     refreshSphere();
   });
-  source.addEventListener('sphere_changed', (e) => {
-    const d = JSON.parse(e.data) || {};
+  stream.addEventListener('sphere_changed', (d) => {
     setFade(d.transition_s);
     paintSphere(d.sphere);
     addEvent('sphere_changed', d);
   });
+  stream.addEventListener('user_utterance', onUserUtterance);
+  stream.addEventListener('agent_utterance_delta', onAgentDelta);
+  stream.addEventListener('agent_utterance', onAgentUtterance);
+  stream.addEventListener('turn_latency', onTurnLatency);
+  stream.addEventListener('segment_dropped', onSegmentDropped);
+  stream.addEventListener('display', (d) => addEvent('display', d));
   ['behaviour', 'tool_used', 'conversation_started', 'conversation_ended', 'error'].forEach((type) => {
-    source.addEventListener(type, (e) => addEvent(type, e.data ? JSON.parse(e.data) : {}));
+    stream.addEventListener(type, (d) => addEvent(type, d));
   });
 }
 
@@ -406,21 +500,35 @@ async function callVoice(body) {
 }
 
 function paintVoice(status) {
-  if (!status || status.running !== true) {
-    el.voiceControl.hidden = true;
-    return;
-  }
-  el.voiceControl.hidden = false;
-  if (typeof status.barge_in === 'boolean') el.bargeToggle.checked = status.barge_in;
-  el.voiceState.textContent = status.barge_in
-    ? 'on — talking over her stops her'
-    : 'off — she always finishes';
+  /* The block stays visible; only its words change. */
+  const running = !!status && status.running === true;
+  el.voiceStatus.textContent = !status ? 'unknown'
+    : (running ? 'running' : 'stopped') + (status.state ? ' · ' + status.state : '');
+  el.voiceStart.disabled = running;
+  el.voiceStop.disabled = !!status && !running;
+  el.bargeToggle.disabled = !running;
+  if (status && typeof status.barge_in === 'boolean') el.bargeToggle.checked = status.barge_in;
+  el.voiceState.textContent = !running ? ''
+    : status.barge_in ? 'on — talking over her stops her' : 'off — she always finishes';
+}
+
+function voiceError(err, fallback) {
+  showError(err.message === '401' ? 'Enter the tool secret first.' : fallback);
 }
 
 async function refreshVoice() {
   try { paintVoice(await callVoice({ action: 'status' })); }
-  catch { el.voiceControl.hidden = true; }
+  catch { paintVoice(null); }
 }
+
+async function voiceAction(action) {
+  showError('');
+  try { paintVoice(await callVoice({ action })); }
+  catch (err) { voiceError(err, 'Could not ' + action + ' the voice.'); }
+}
+
+el.voiceStart.addEventListener('click', () => voiceAction('start'));
+el.voiceStop.addEventListener('click', () => voiceAction('stop'));
 
 el.bargeToggle.addEventListener('change', async () => {
   const enabled = el.bargeToggle.checked;
@@ -428,7 +536,7 @@ el.bargeToggle.addEventListener('change', async () => {
     paintVoice(await callVoice({ action: 'set_barge_in', enabled }));
   } catch (err) {
     el.bargeToggle.checked = !enabled;
-    showError(err.message === '401' ? 'Enter the tool secret first.' : 'Could not change interruption.');
+    voiceError(err, 'Could not change interruption.');
   }
 });
 
@@ -441,4 +549,3 @@ el.secretForm.addEventListener('submit', (e) => {
 });
 
 loadConfig().then(refreshSphere).then(connect).then(refreshVoice);
-requestAnimationFrame(breathe);

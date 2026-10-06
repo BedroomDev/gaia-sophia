@@ -23,6 +23,7 @@ import asyncio
 import contextlib
 import logging
 import time
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
@@ -55,6 +56,8 @@ class Speaker:
         self._clock = clock
         self._task: asyncio.Task[None] | None = None
         self._owner: str | None = None
+        #: Playback tasks cut short by :meth:`stop`, whether or not they ended cancelled.
+        self._stopped: weakref.WeakSet[asyncio.Task[None]] = weakref.WeakSet()
 
     @property
     def busy(self) -> bool:
@@ -119,6 +122,7 @@ class Speaker:
         task = self._task
         if task is None or task.done():
             return
+        self._stopped.add(task)
         try:
             await self.player.stop()
         except Exception:
@@ -126,6 +130,14 @@ class Speaker:
         if not task.done():
             task.cancel()
             await asyncio.wait({task})
+
+    def was_stopped(self, task: asyncio.Task[Any] | None) -> bool:
+        """Whether ``task`` was cut short by :meth:`stop` rather than ending on its own.
+
+        A stopped player often lets its task finish normally instead of
+        cancelled, so ``task.cancelled()`` alone misses most interruptions.
+        """
+        return task is not None and task in self._stopped
 
     async def aclose(self) -> None:
         """Stop speaking and close the voice."""

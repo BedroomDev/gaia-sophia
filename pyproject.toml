@@ -31,6 +31,9 @@ gaia-agent = "gaia.elevenlabs.sync:main"
 gaia-ingest = "gaia.rag.ingest:main"
 gaia-prep = "gaia.rag.prep:main"
 gaia-talk = "gaia.conversation.repl:main"
+gaia-transcribe = "gaia.rag.transcribe:main"
+gaia-overview = "gaia.rag.overview:main"
+gaia-eval = "gaia.rag.eval:main"
 
 [dependency-groups]
 dev = [

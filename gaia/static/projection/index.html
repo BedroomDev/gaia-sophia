@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Gaia Sophia — projection</title>
+  <link rel="stylesheet" href="/static/projection/projection.css">
+</head>
+<body data-state="idle" data-scene="idle">
+  <div class="stage" id="stage">
+    <canvas id="scene" aria-hidden="true"></canvas>
+    <div class="overlay" id="overlay" aria-live="polite">
+      <p class="thought" id="thought"></p>
+      <div class="display" id="display">
+        <img class="display-img" id="display-img" alt="" hidden>
+        <p class="display-text" id="display-text"></p>
+      </div>
+      <div class="lower">
+        <p class="user-line" id="user-line"></p>
+        <div class="captions" id="captions"></div>
+      </div>
+    </div>
+    <div class="warp-grid" aria-hidden="true"></div>
+  </div>
+
+  <div class="warp-layer" id="warp-layer" hidden></div>
+
+  <aside class="help" id="help" hidden>
+    <h2>Gaia Sophia · projection</h2>
+    <dl>
+      <dt>F</dt><dd>fullscreen (or double click)</dd>
+      <dt>H</dt><dd>this help</dd>
+      <dt>W</dt><dd>corner-pin: drag the four corners</dd>
+      <dt>Tab / arrows</dt><dd>while pinning: pick a corner, nudge 1 px (Shift: 10 px)</dd>
+      <dt>R</dt><dd>while pinning: reset the corners</dd>
+      <dt>Esc</dt><dd>close help and corner-pin</dd>
+    </dl>
+    <p class="help-params"><code>?captions=0</code> hides subtitles<br><code>?user=1</code> shows what visitors say<br><code>?debug=1</code> test hooks (keys 1–6 switch scenes)</p>
+    <p class="help-status">feed: <span id="feed-status">–</span></p>
+  </aside>
+
+  <script type="module" src="/static/projection/main.js"></script>
+</body>
+</html>

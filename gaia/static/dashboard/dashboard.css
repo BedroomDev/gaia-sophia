@@ -54,6 +54,7 @@ h2 { font-size: 0.72rem; font-weight: 600; letter-spacing: 0.14em; text-transfor
   grid-template-columns: minmax(220px, 1fr) minmax(320px, 1.6fr) minmax(240px, 1.1fr);
   grid-template-areas:
     "vitals sphere scenes"
+    "convo convo latency"
     "thoughts thoughts events";
   gap: 16px;
   padding: 16px;
@@ -64,6 +65,8 @@ h2 { font-size: 0.72rem; font-weight: 600; letter-spacing: 0.14em; text-transfor
 .vitals { grid-area: vitals; }
 .sphere-panel { grid-area: sphere; }
 .scenes { grid-area: scenes; }
+.conversation-panel { grid-area: convo; }
+.latency-panel { grid-area: latency; }
 .thoughts { grid-area: thoughts; }
 .events { grid-area: events; }
 
@@ -105,61 +108,6 @@ h2 { font-size: 0.72rem; font-weight: 600; letter-spacing: 0.14em; text-transfor
 
 .sphere-stage { display: grid; place-items: center; gap: 16px; width: 100%; min-height: 260px; }
 
-/* The outer disc owns the heartbeat (transform/filter) and the JS breath glow
-   (box-shadow). Everything the sphere state paints lives one layer further in,
-   so a beat, the glow and an effect never fight over the same property. */
-.sphere {
-  width: min(230px, 46vw);
-  aspect-ratio: 1;
-  border-radius: 50%;
-  background: #06080b;
-  transition: transform 220ms ease-out, filter 220ms ease-out;
-  will-change: transform, filter;
-}
-.sphere.beat {
-  transition: transform 70ms ease-out, filter 70ms ease-out;
-  transform: scale(1.08);
-  filter: brightness(1.45);
-}
-
-/* Registered so colour and brightness can fade over the scene's transition_s. */
-@property --sphere-c1 { syntax: '<color>'; inherits: true; initial-value: #2E8B57; }
-@property --sphere-c2 { syntax: '<color>'; inherits: true; initial-value: #12351f; }
-@property --sphere-level { syntax: '<number>'; inherits: true; initial-value: 0.7; }
-
-/* --sphere-level is the hardware brightness (0..1); 0 is dim, never gone.
-   --sphere-speed (0..1) sets each effect's tempo; --sphere-fade the crossfade. */
-.sphere-surface {
-  --sphere-speed: 0.5;
-  --sphere-fade: 1s;
-  --fx-dur: 1s;
-  position: relative;
-  width: 100%;
-  height: 100%;
-  border-radius: 50%;
-  overflow: hidden;
-  isolation: isolate;
-  filter: brightness(calc(0.15 + var(--sphere-level) * 1.0));
-  transition:
-    --sphere-c1 var(--sphere-fade) ease-in-out,
-    --sphere-c2 var(--sphere-fade) ease-in-out,
-    --sphere-level var(--sphere-fade) ease-in-out;
-}
-
-.sphere-surface > i {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  pointer-events: none;
-}
-
-.sphere-paint {
-  background: radial-gradient(circle at 36% 30%, var(--sphere-c1) 0%, var(--sphere-c2) 76%);
-}
-
-/* Overlays only show up for the effects that use them. */
-.sphere-flare, .sphere-motes { opacity: 0; mix-blend-mode: screen; }
-
 .sphere-state {
   font-size: 0.75rem;
   letter-spacing: 0.12em;
@@ -167,123 +115,6 @@ h2 { font-size: 0.72rem; font-weight: 600; letter-spacing: 0.14em; text-transfor
   font-variant-numeric: tabular-nums;
 }
 
-/* breathe — the whole surface swells and fades, slow and soft. */
-.sphere-surface[data-effect="breathe"] { --fx-dur: calc(7s - var(--sphere-speed) * 5s); }
-.sphere-surface[data-effect="breathe"] .sphere-paint { animation: fx-breathe var(--fx-dur) ease-in-out infinite; }
-
-@keyframes fx-breathe {
-  0%, 100% { filter: brightness(0.55); }
-  50% { filter: brightness(1.18); }
-}
-
-/* fire — the base flickers unevenly, a heat flare licks up from below and
-   embers in the sphere's own colour rise through it. */
-.sphere-surface[data-effect="fire"] { --fx-dur: calc(1.6s - var(--sphere-speed) * 1.25s); }
-.sphere-surface[data-effect="fire"] .sphere-paint { animation: fx-fire-base var(--fx-dur) linear infinite; }
-.sphere-surface[data-effect="fire"] .sphere-flare {
-  opacity: 0.8;
-  background: radial-gradient(ellipse 75% 60% at 50% 100%,
-    color-mix(in srgb, var(--sphere-c1), white 35%) 0%, var(--sphere-c1) 35%, transparent 72%);
-  transform-origin: 50% 100%;
-  animation: fx-fire-flare var(--fx-dur) linear infinite;
-}
-.sphere-surface[data-effect="fire"] .sphere-motes {
-  opacity: 0.9;
-  background-image:
-    radial-gradient(circle at 30% 50%, color-mix(in srgb, var(--sphere-c1), white 55%) 0 2px, transparent 3px),
-    radial-gradient(circle at 70% 30%, color-mix(in srgb, var(--sphere-c1), white 40%) 0 1.5px, transparent 2.5px),
-    radial-gradient(circle at 15% 80%, color-mix(in srgb, var(--sphere-c1), white 25%) 0 1px, transparent 2px);
-  background-size: 46px 70px, 34px 104px, 61px 140px;
-  -webkit-mask-image: linear-gradient(to top, #000 15%, transparent 85%);
-  mask-image: linear-gradient(to top, #000 15%, transparent 85%);
-  animation: fx-embers calc(var(--fx-dur) * 2.8) linear infinite;
-}
-
-@keyframes fx-fire-base {
-  0%, 100% { filter: brightness(1); }
-  13% { filter: brightness(1.22); }
-  27% { filter: brightness(0.86); }
-  41% { filter: brightness(1.12); }
-  58% { filter: brightness(0.93); }
-  72% { filter: brightness(1.28); }
-  86% { filter: brightness(0.9); }
-}
-
-@keyframes fx-fire-flare {
-  0%, 100% { opacity: 0.75; transform: scaleY(1) translateY(0); }
-  17% { opacity: 1; transform: scaleY(1.14) translateY(-3%); }
-  31% { opacity: 0.55; transform: scaleY(0.94) translateY(1%); }
-  48% { opacity: 0.9; transform: scaleY(1.08) translateY(-2%); }
-  63% { opacity: 0.6; transform: scaleY(0.97) translateY(0); }
-  79% { opacity: 1; transform: scaleY(1.18) translateY(-4%); }
-}
-
-/* Each layer moves exactly one (or two) tile heights, so the loop is seamless. */
-@keyframes fx-embers {
-  from { background-position: 0 0, 12px 0, 27px 0; }
-  to { background-position: 0 -70px, 12px -208px, 27px -140px; }
-}
-
-/* wave — a band of both colours drifts slowly across, the sphere shading stays put. */
-.sphere-surface[data-effect="wave"] { --fx-dur: calc(14s - var(--sphere-speed) * 11s); }
-.sphere-surface[data-effect="wave"] .sphere-paint {
-  background:
-    radial-gradient(circle at 36% 30%, rgba(255, 255, 255, 0.18), transparent 45%),
-    radial-gradient(circle at 50% 50%, transparent 55%, rgba(0, 0, 0, 0.45) 100%),
-    linear-gradient(115deg, var(--sphere-c1), var(--sphere-c2), var(--sphere-c1));
-  background-size: 100% 100%, 100% 100%, 200% 100%;
-  background-repeat: no-repeat, no-repeat, repeat-x;
-  animation: fx-wave var(--fx-dur) linear infinite;
-}
-
-@keyframes fx-wave {
-  from { background-position: 0 0, 0 0, 0% 0; }
-  to { background-position: 0 0, 0 0, 200% 0; }
-}
-
-/* sparkle — two sparse grids of light points flash briefly, each flash in a new spot. */
-.sphere-surface[data-effect="sparkle"] { --fx-dur: calc(5.2s - var(--sphere-speed) * 3.8s); }
-.sphere-surface[data-effect="sparkle"] .sphere-flare,
-.sphere-surface[data-effect="sparkle"] .sphere-motes {
-  background-image:
-    radial-gradient(circle, #fff 0 1.5px, color-mix(in srgb, var(--sphere-c1), white 30%) 2.5px, transparent 5px),
-    radial-gradient(circle, color-mix(in srgb, var(--sphere-c1), white 60%) 0 1px, transparent 4px);
-  animation: fx-sparkle var(--fx-dur) ease-out infinite;
-}
-.sphere-surface[data-effect="sparkle"] .sphere-flare { background-size: 58px 52px, 41px 67px; }
-.sphere-surface[data-effect="sparkle"] .sphere-motes {
-  background-size: 47px 61px, 66px 39px;
-  animation-delay: calc(var(--fx-dur) * -0.13);
-}
-
-@keyframes fx-sparkle {
-  0% { opacity: 0; background-position: 0 0, 30px 17px; }
-  5% { opacity: 1; }
-  14%, 25% { opacity: 0; background-position: 0 0, 30px 17px; }
-  25.01% { background-position: 23px 41px, 7px 29px; }
-  30% { opacity: 1; }
-  39%, 50% { opacity: 0; background-position: 23px 41px, 7px 29px; }
-  50.01% { background-position: 11px 19px, 19px 53px; }
-  55% { opacity: 1; }
-  64%, 75% { opacity: 0; background-position: 11px 19px, 19px 53px; }
-  75.01% { background-position: 37px 7px, 2px 8px; }
-  80% { opacity: 1; }
-  89%, 100% { opacity: 0; background-position: 37px 7px, 2px 8px; }
-}
-
-/* rainbow — the hue runs round the wheel, whatever the colours are. */
-.sphere-surface[data-effect="rainbow"] { --fx-dur: calc(24s - var(--sphere-speed) * 20s); }
-.sphere-surface[data-effect="rainbow"] .sphere-paint { animation: fx-rainbow var(--fx-dur) linear infinite; }
-
-@keyframes fx-rainbow {
-  from { filter: hue-rotate(0deg); }
-  to { filter: hue-rotate(360deg); }
-}
-
-/* The state stays readable (colour, brightness, label); only the motion stops. */
-@media (prefers-reduced-motion: reduce) {
-  .sphere-surface > i { animation: none !important; }
-}
 
 /* ---------- what she is doing right now ---------- */
 
@@ -402,7 +233,7 @@ h2 { font-size: 0.72rem; font-weight: 600; letter-spacing: 0.14em; text-transfor
 @media (max-width: 800px) {
   .grid {
     grid-template-columns: 1fr;
-    grid-template-areas: "sphere" "vitals" "scenes" "thoughts" "events";
+    grid-template-areas: "sphere" "vitals" "scenes" "convo" "latency" "thoughts" "events";
   }
   .log ul { max-height: 220px; }
 }
@@ -422,3 +253,39 @@ h2 { font-size: 0.72rem; font-weight: 600; letter-spacing: 0.14em; text-transfor
 }
 .switch-row input[type="checkbox"]:checked { background: var(--accent); }
 .switch-row input[type="checkbox"]:checked::after { transform: translateX(20px); }
+
+/* ---------- voice buttons, sphere controls, links ---------- */
+.voice-control h3, .sphere-controls h3 { font-size: 0.72rem; font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-faint); margin: 0 0 10px; }
+.voice-row { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.voice-row button {
+  font: inherit; font-size: 0.85rem; padding: 7px 14px; color: var(--ink);
+  background: #1a1e27; border: 1px solid var(--panel-edge); border-radius: 8px; cursor: pointer;
+}
+.voice-row button:hover { background: #222836; }
+.voice-row button:disabled { opacity: 0.45; cursor: progress; }
+.voice-status { color: var(--ink-dim); font-size: 0.8rem; }
+.sphere-controls { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--panel-edge); }
+.ctl-row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; font-size: 0.8rem; color: var(--ink-dim); }
+.ctl-row label { min-width: 62px; }
+.ctl-row input[type="range"] { flex: 1; accent-color: var(--accent); }
+.ctl-row input[type="color"] { width: 40px; height: 28px; padding: 0; border: 1px solid var(--panel-edge); border-radius: 6px; background: #0c0f14; }
+.ctl-row select { font: inherit; font-size: 0.85rem; padding: 6px 8px; color: var(--ink); background: #0c0f14; border: 1px solid var(--panel-edge); border-radius: 8px; }
+.links { margin: 14px 0 0; font-size: 0.8rem; display: flex; gap: 14px; }
+.links a { color: var(--accent); text-decoration: none; }
+
+/* ---------- conversation, latency ---------- */
+.conversation-panel ul { list-style: none; margin: 0; padding: 0; max-height: 300px; overflow-y: auto; }
+.conversation-panel li { padding: 8px 0; border-bottom: 1px solid #171b23; font-size: 0.9rem; }
+.conversation-panel li:last-child { border-bottom: 0; }
+.conversation-panel .empty { color: var(--ink-faint); }
+.conversation-panel .who { display: inline-block; min-width: 64px; font-size: 0.75rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-faint); }
+.conversation-panel li[data-who="gaia"] .who { color: var(--accent); }
+.conversation-panel li[data-live="true"] .text { color: var(--ink-dim); }
+.conversation-panel .flag { color: var(--accent-warm); font-size: 0.75rem; margin-left: 8px; }
+.latency { width: 100%; border-collapse: collapse; font-size: 0.82rem; font-variant-numeric: tabular-nums; }
+.latency th { text-align: right; color: var(--ink-faint); font-weight: 600; font-size: 0.72rem; padding-bottom: 6px; }
+.latency th:first-child, .latency td:first-child { text-align: left; color: var(--ink-dim); }
+.latency td { text-align: right; padding: 3px 0; }
+.latency .empty td { color: var(--ink-faint); text-align: left; }
+.ignored { margin: 12px 0 0; font-size: 0.8rem; color: var(--ink-dim); }
+.ignored span + span { color: var(--ink-faint); margin-left: 6px; }

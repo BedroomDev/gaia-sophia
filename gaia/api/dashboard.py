@@ -62,6 +62,29 @@ async def dashboard() -> FileResponse:
     return FileResponse(INDEX_FILE, media_type="text/html", headers=NO_CACHE)
 
 
+def _page(name: str) -> FileResponse:
+    """Serve ``static/<name>/index.html``; a missing file is a 500 like the dashboard."""
+    index = STATIC_DIR / name / "index.html"
+    if not index.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"The {name} page is not installed",
+        )
+    return FileResponse(index, media_type="text/html", headers=NO_CACHE)
+
+
+@router.get("/sphere", include_in_schema=False)
+async def sphere_page() -> FileResponse:
+    """Serve the full-screen sphere (kiosk view)."""
+    return _page("sphere")
+
+
+@router.get("/projection", include_in_schema=False)
+async def projection_page() -> FileResponse:
+    """Serve the projection-mapping page."""
+    return _page("projection")
+
+
 @router.get("/dashboard/config")
 async def dashboard_config(request: Request) -> dict[str, Any]:
     """The scenes the page may offer, and whether pressing them needs a secret.

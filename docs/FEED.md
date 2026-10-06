@@ -25,8 +25,8 @@ Frame format (per event):
 | `agent_utterance_delta` | `text`, `index` | one spoken chunk (a sentence) of the reply in progress; fires as it is handed to the voice, just before it is heard; streaming mode only. The full `agent_utterance` still follows once per reply — do not render both |
 | `scene_changed` | `scene`, `transition_s` | Gaia (or dashboard) switched the room scene: idle, fire, ocean, forest, cosmos, heart |
 | `sphere_changed` | `sphere: {color, color2, effect, brightness, speed}` | fine-grained sphere tweak |
-| `thought` | `text`, `source`, `scene`, `spoken: bool` | Gaia "remembering": an idle reflection (`source` = a document title), or what a search during a conversation turned up (`source: "conversation"`); `spoken` is true when Gaia is also saying it aloud (see `reflection_voice`) |
-| `thinking` | `tool`, `detail` | fired the moment Gaia reaches for a tool, before it runs — `detail` is a human-readable line ("searching memory for 'Phil Lane Cork'", "changing the room to fire"); good for a "she is working on it" beat |
+| `thought` | `text`, `source`, `scene`, `spoken: bool`, `kind` | Gaia "remembering": an idle reflection (`source` = a document title), or what a search during a conversation turned up (`source: "conversation"`); `spoken` is true when Gaia is also saying it aloud (see `reflection_voice`). `kind` is `musing` (an idle reflection she put into her own words), `memory` (an idle reflection quoted as it is, because there was no LLM or it failed) or `recall` (what rose in her during a conversation turn; `text` is then "<label> comes back to me — <excerpt>", or "Nothing of that is present to me right now."). Older consumers can ignore `kind` |
+| `thinking` | `tool`, `detail` | fired the moment Gaia reaches for a tool, before it runs; `tool` is `knowledge_search` for her memory tool (the model calls it `remember`; the same name appears in `tools_used`) — `detail` is a human-readable line ("remembering Phil Lane Cork", "letting the room become fire"); good for a "she is working on it" beat |
 | `beat` | `bpm`, `beats` | every heartbeat (~42–88 bpm) — sync pulsing effects to this |
 | `vitals` | `mood`, `energy`, `attention`, `bpm`, `phase`, `in_conversation`, `current_thought`, … | every 2 s — mood/energy as color/intensity drivers |
 | `session_state` | `state` | voice loop moved between `idle`, `listening`, `thinking`, `speaking` — drive "she is listening / she is answering" imagery from this |
@@ -35,6 +35,8 @@ Frame format (per event):
 | `behaviour` | `name`, … | autonomous behaviour fired (idle return, attention nudge, …) |
 | `reflection_voice` | `state: started\|ended`, `text`, `source`, `interrupted?` | Gaia speaks an idle reflection aloud (opt-in, `GAIA_REFLECTION_VOICE`); `started` and `ended` both carry `text` and `source`, `ended` adds `interrupted` (true if cut off); `session_state` does not change during it |
 | `turn_latency` | see below | once per voice turn: where the time went, in whole milliseconds |
+| `display` | `id`, `text?`, `image_url?`, `seconds`, `clear?` | Gaia (or `POST /tools/display`) puts a name, a line or an image into the room: show `text` and/or the image at `image_url` for `seconds`. `clear: true` takes down whatever is showing. `image_url` is a path below `/static/` on the Gaia server or a URL on an allowed host; `text` is at most 280 characters. Treat the text as plain text |
+| `segment_dropped` | `reason`, `duration_s`, `words?`, `confidence?` | the ears heard a segment that did not become a turn. `reason` is `empty`, `too_short`, `low_confidence`, `busy` or `reopen_delay`; `words` and `confidence` appear where they are known. Never carries the text. Useful for seeing that she is listening to noise |
 
 ### `turn_latency` fields
 

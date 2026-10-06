@@ -74,9 +74,16 @@ def verify_signature(secret: str, header: str | None, body: bytes, now: float) -
 
 
 def _authenticate(request: Request, body: bytes) -> None:
-    """Raise 401 unless the request is signed — or the secret is unset (dev mode)."""
-    secret = request.app.state.settings.elevenlabs_webhook_secret
+    """Raise unless the request is signed.
+
+    Without a secret the endpoint does not exist (404), unless
+    ``webhook_allow_unsigned`` opts into the unverified dev mode.
+    """
+    settings = request.app.state.settings
+    secret = settings.elevenlabs_webhook_secret
     if not secret:
+        if not settings.webhook_allow_unsigned:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Webhook disabled")
         logger.warning("GAIA_ELEVENLABS_WEBHOOK_SECRET is empty — accepting an unverified webhook")
         return
     if not verify_signature(secret, request.headers.get(SIGNATURE_HEADER), body, time.time()):

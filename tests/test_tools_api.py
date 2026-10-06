@@ -226,3 +226,26 @@ def test_starting_the_voice_without_a_microphone_reports_the_reason(
     body = response.json()
     assert body["running"] is False
     assert "no default input device" in body["error"]
+
+
+def test_display_shows_text_in_the_room(client: TestClient) -> None:
+    response = client.post(
+        "/tools/display",
+        json={"text": "Anna", "image_url": "https://evil.example/x.png", "seconds": 8},
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["text"] == "Anna"
+    assert body["image_url"] == ""
+    assert body["seconds"] == 8
+
+
+def test_display_rejects_out_of_range_seconds(client: TestClient) -> None:
+    response = client.post("/tools/display", json={"text": "x", "seconds": 500}, headers=AUTH)
+    assert response.status_code == 422
+
+
+def test_display_needs_the_secret(client: TestClient) -> None:
+    assert client.post("/tools/display", json={"text": "x"}).status_code == 401

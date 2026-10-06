@@ -13,6 +13,7 @@ import yaml
 from gaia.config import Settings
 from gaia.conversation.brain import Brain
 from gaia.conversation.session import SOURCE, TalkSession
+from gaia.rag.store import CONVERSATIONS_COLLECTION
 from gaia.runtime import Runtime, build_runtime
 from gaia.services import Deps
 
@@ -100,15 +101,20 @@ async def test_the_transcript_survives_the_chunker(runtime: Runtime, settings: S
     assert chunks[0].title
 
 
-async def test_what_was_said_becomes_searchable(runtime: Runtime, settings: Settings) -> None:
+async def test_what_was_said_is_kept_apart_from_what_gaia_remembers(
+    runtime: Runtime, settings: Settings
+) -> None:
     session = session_for(runtime, settings, "The kingfisher waits by the river.")
     await session.start()
     await session.turn("tell me something")
     await session.end()
 
+    conversations = runtime.store.sibling(CONVERSATIONS_COLLECTION)
+    assert any(source.startswith("conversations/") for source in conversations.sources())
+    assert not any(source.startswith("conversations/") for source in runtime.store.sources())
+
     hits = await runtime.search.search("kingfisher", k=3)
-    assert hits
-    assert any("kingfisher" in hit.text for hit in hits)
+    assert not any("kingfisher" in hit.text for hit in hits)
 
 
 async def test_an_empty_conversation_leaves_nothing_behind(

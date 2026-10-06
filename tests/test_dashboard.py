@@ -116,3 +116,31 @@ def test_the_stylesheet_dresses_the_status_line(client: TestClient) -> None:
     assert "@keyframes listening" in css
     assert "@keyframes ellipsis" in css
     assert ".status-thinking" in css
+
+
+def test_the_page_has_the_control_panel_elements(client: TestClient) -> None:
+    page = client.get("/dashboard").text
+    for element_id in (
+        "transcript", "voice-start", "voice-stop", "voice-status", "voice-control",
+        "barge-toggle", "ctl-color", "ctl-color2", "ctl-effect", "ctl-brightness",
+        "ctl-speed", "latency-body", "ignored-count", "ignored-last", "sphere-surface",
+    ):
+        if element_id == "sphere-surface":
+            continue  # created by the script, not the page
+        assert f'id="{element_id}"' in page, element_id
+    assert 'href="/sphere"' in page
+    assert 'href="/projection"' in page
+    # The voice block is no longer hidden while the voice is stopped.
+    assert 'id="voice-control" hidden' not in page
+
+
+def test_the_script_handles_the_new_feed_events(client: TestClient) -> None:
+    script = client.get("/static/dashboard/dashboard.js").text
+    for event in (
+        "user_utterance", "agent_utterance_delta", "agent_utterance",
+        "turn_latency", "segment_dropped", "display",
+    ):
+        assert f"addEventListener('{event}'" in script, event
+    assert "/tools/set_sphere" in script
+    assert "action: 'start'" in script or "voiceAction('start')" in script
+    assert "Enter the tool secret first." in script

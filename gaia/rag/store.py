@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import random
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,8 @@ from gaia.rag.chunker import Chunk
 logger = logging.getLogger(__name__)
 
 DEFAULT_COLLECTION = "gaia_knowledge"
+#: Visitor conversations live apart from the knowledge, in the same directory.
+CONVERSATIONS_COLLECTION = "gaia_conversations"
 
 Where = dict[str, Any] | None
 
@@ -28,6 +31,10 @@ class Hit(BaseModel):
     title: str = ""
     score: float = 0.0
     meta: dict[str, Any] = Field(default_factory=dict)
+    #: Store id of the chunk (``source#index``); empty when unknown.
+    id: str = ""
+    #: Ordering key set by the search (fused rank, or the cosine score).
+    rank: float = 0.0
 
 
 def _sanitise(meta: dict[str, Any]) -> dict[str, str | int | float | bool]:
@@ -56,10 +63,25 @@ class ChromaStore:
             path=str(self.persist_dir),
             settings=ChromaSettings(anonymized_telemetry=False, allow_reset=True),
         )
-        self._collection = self._client.get_or_create_collection(
+        self._collection = self._open(collection)
+        #: Bumped on every write through this instance (upsert, delete).
+        self.revision = 0
+
+    def _open(self, collection: str) -> Any:
+        return self._client.get_or_create_collection(
             name=collection,
             metadata={"hnsw:space": "cosine"},
         )
+
+    def sibling(self, collection: str) -> ChromaStore:
+        """Return a store for another ``collection`` sharing this client."""
+        other = object.__new__(type(self))
+        other.persist_dir = self.persist_dir
+        other.collection_name = collection
+        other._client = self._client
+        other._collection = self._open(collection)
+        other.revision = 0
+        return other
 
     def upsert(self, chunks: list[Chunk], embeddings: list[list[float]]) -> int:
         """Insert or replace ``chunks`` together with their ``embeddings``."""
@@ -85,21 +107,24 @@ class ChromaStore:
             metadatas=metadatas,
             embeddings=embeddings,
         )
+        self.revision += 1
         return len(chunks)
 
     def query(self, embedding: list[float], k: int = 5, where: Where = None) -> list[Hit]:
         """Return the ``k`` nearest chunks to ``embedding``."""
-        if k <= 0 or self.count() == 0:
+        total = self.count()
+        if k <= 0 or total == 0:
             return []
         result = self._collection.query(
             query_embeddings=[embedding],
-            n_results=k,
+            n_results=min(k, total),
             where=where or None,
             include=["documents", "metadatas", "distances"],
         )
         return [
-            self._to_hit(document, metadata, distance)
-            for document, metadata, distance in zip(
+            self._to_hit(document, metadata, distance, chunk_id)
+            for chunk_id, document, metadata, distance in zip(
+                (result.get("ids") or [[]])[0],
                 (result.get("documents") or [[]])[0],
                 (result.get("metadatas") or [[]])[0],
                 (result.get("distances") or [[]])[0],
@@ -107,9 +132,55 @@ class ChromaStore:
             )
         ]
 
+    def get(self, ids: list[str]) -> list[Hit]:
+        """Return the stored chunks for ``ids``, in that order (unknown ids skipped)."""
+        if not ids:
+            return []
+        result = self._collection.get(ids=list(ids), include=["documents", "metadatas"])
+        found = {
+            chunk_id: self._to_hit(document, metadata, None, chunk_id)
+            for chunk_id, document, metadata in zip(
+                result.get("ids") or [],
+                result.get("documents") or [],
+                result.get("metadatas") or [],
+                strict=False,
+            )
+        }
+        return [found[chunk_id] for chunk_id in ids if chunk_id in found]
+
+    def iter_chunks(self, page: int = 1000) -> Iterator[Hit]:
+        """Yield every stored chunk, fetched ``page`` at a time."""
+        offset = 0
+        page = max(1, page)
+        while True:
+            result = self._collection.get(
+                limit=page, offset=offset, include=["documents", "metadatas"]
+            )
+            ids = result.get("ids") or []
+            if not ids:
+                return
+            for chunk_id, document, metadata in zip(
+                ids,
+                result.get("documents") or [],
+                result.get("metadatas") or [],
+                strict=False,
+            ):
+                yield self._to_hit(document, metadata, None, chunk_id)
+            if len(ids) < page:
+                return
+            offset += len(ids)
+
     def delete_by_source(self, source: str) -> None:
-        """Remove every chunk belonging to ``source``."""
-        self._collection.delete(where={"source": source})
+        """Remove every chunk belonging to ``source``.
+
+        ``revision`` only moves when something was actually removed, so a
+        precautionary delete of an unknown source triggers no index rebuild.
+        """
+        existing = self._collection.get(where={"source": source}, include=[]).get("ids") or []
+        if not existing:
+            return
+        self._collection.delete(ids=list(existing))
+        self.revision += 1
 
     def count(self) -> int:
         """Return the number of stored chunks."""
@@ -145,7 +216,9 @@ class ChromaStore:
         return self._to_hit(documents[0], metadatas[0], None)
 
     @staticmethod
-    def _to_hit(document: str | None, metadata: Any, distance: float | None) -> Hit:
+    def _to_hit(
+        document: str | None, metadata: Any, distance: float | None, chunk_id: str = ""
+    ) -> Hit:
         meta = dict(metadata or {})
         return Hit(
             text=document or "",
@@ -153,4 +226,5 @@ class ChromaStore:
             title=str(meta.get("title", "")),
             score=0.0 if distance is None else 1.0 - float(distance),
             meta=meta,
+            id=str(chunk_id or ""),
         )

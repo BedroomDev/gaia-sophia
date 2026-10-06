@@ -1,0 +1,64 @@
+/* /sphere — the sphere alone on black, for a kiosk screen. */
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: #000;
+  overflow: hidden;
+  cursor: none;
+}
+
+.stage {
+  display: grid;
+  place-items: center;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+}
+
+.sphere-mount {
+  --sphere-size: min(80vmin, 100vw, 100vh);
+  display: grid;
+  place-items: center;
+}
+
+/* A faint ring around the disc while a conversation is going on. */
+.sphere { position: relative; }
+.sphere::after {
+  content: "";
+  position: absolute;
+  inset: -3.5%;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.28);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 400ms ease;
+}
+body[data-state="listening"] .sphere::after { opacity: 0.55; }
+body[data-state="thinking"] .sphere::after { opacity: 0.8; animation: ring-think 1.4s ease-in-out infinite; }
+body[data-state="speaking"] .sphere::after { opacity: 0.9; animation: ring-speak 0.9s ease-in-out infinite; }
+
+@keyframes ring-think {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 0.8; }
+}
+@keyframes ring-speak {
+  0%, 100% { transform: scale(1); opacity: 0.9; }
+  50% { transform: scale(1.025); opacity: 0.45; }
+}
+
+.sphere-label {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 3vmin;
+  text-align: center;
+  font: 0.8rem/1.2 ui-monospace, Menlo, monospace;
+  letter-spacing: 0.12em;
+  color: rgba(255, 255, 255, 0.4);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sphere::after { animation: none !important; }
+}

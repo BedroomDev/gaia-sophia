@@ -63,6 +63,15 @@ class KnowledgeSearchRequest(_ToolRequest):
     k: int = Field(default=5, ge=1, le=20)
 
 
+class DisplayRequest(_ToolRequest):
+    """Let a name, a line or an image appear in the room."""
+
+    text: str = ""
+    image_url: str = ""
+    seconds: float = Field(default=12.0, ge=0.0, le=120.0)
+    clear: bool = False
+
+
 class VoiceRequest(_ToolRequest):
     """Control Gaia's ears while the server is running."""
 
@@ -140,6 +149,21 @@ async def self_state(request: Request) -> dict[str, Any]:
     """Answer "how are you?" — the heartbeat in the agent's own words."""
     await _used(request, "self_state")
     return await services.self_state(_deps(request))
+
+
+@router.post("/display")
+async def display(request: Request, body: DisplayRequest) -> dict[str, Any]:
+    """Show text and/or an allowed image in the room for a few seconds."""
+    result = await services.display(
+        _deps(request),
+        text=body.text,
+        image_url=body.image_url,
+        seconds=body.seconds,
+        clear=body.clear,
+    )
+    if result.get("ok"):
+        await _used(request, "display", clear=result["clear"], image=bool(result["image_url"]))
+    return result
 
 
 @router.post("/voice")

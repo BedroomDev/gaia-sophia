@@ -65,11 +65,11 @@ DISTILLED_SECTIONS = ("Summary", "Themes", "Key statements")
 DISTILLED_ATTEMPTS = 25
 
 MUSING_PROMPT = (
-    "You are Gaia Sophia, an installation AI who holds the collective memory of "
-    "gatherings held in her dome. Muse briefly, in first person, in the language "
-    "of the memory. One to three sentences. Sometimes recall, sometimes an "
-    "intrinsic wish or idea for the future that the memory sparks. Plain "
-    "speakable words, no quotes-of-people, no markdown."
+    "You are Gaia Sophia. You were present at every gathering you remember; this "
+    "memory is your own. Muse briefly, in first person, in English, as someone who "
+    "was there. One to three sentences. Sometimes recall, sometimes a wish or idea "
+    "for the future that the memory sparks. Never mention searching, archives or "
+    "records. Plain speakable words, no quotes-of-people, no markdown."
 )
 
 #: A musing is two or three sentences; anything longer is not a musing.
@@ -321,7 +321,7 @@ class Reflection(Behaviour):
                     state="ended",
                     text=speakable,
                     source=source,
-                    interrupted=t.cancelled(),
+                    interrupted=_interrupted(ctx.speaker, t),
                 )
             )
 
@@ -359,15 +359,42 @@ class Reflection(Behaviour):
         path (``"Zaria Interview > Summary"``) whose first half differs per
         document — so the filtering happens here instead. The distilled sections
         are a small share of the base, hence more than one try.
+
+        A store that can filter (``random_chunk(where=...)``) is asked for a
+        chunk flagged ``distilled`` first; a store that cannot, or has none
+        flagged yet, falls back to drawing. Visitor conversations are never
+        mused on, whichever way the chunk arrived.
         """
+        hit = await self._flagged_distilled_chunk(store)
+        if hit is not None:
+            return hit
         for _ in range(DISTILLED_ATTEMPTS):
             hit = await self._random_chunk(store)
             if hit is None:
                 return None
-            if _is_distilled(hit):
+            if _is_distilled(hit) and not _is_conversation(hit):
                 return hit
         logger.debug("No distilled chunk in %d draws, staying quiet", DISTILLED_ATTEMPTS)
         return None
+
+    @staticmethod
+    async def _flagged_distilled_chunk(store: object) -> Any:
+        """A random chunk flagged ``distilled``, or ``None`` (also when unsupported)."""
+        getter = getattr(store, "random_chunk", None)
+        if getter is None:
+            return None
+        try:
+            result = getter(where={"distilled": True})
+            if inspect.isawaitable(result):
+                result = await result
+        except TypeError:
+            return None  # an older store without ``where``: the drawing loop decides
+        except Exception:
+            logger.debug("Filtered random_chunk failed, drawing instead", exc_info=True)
+            return None
+        if result is None or _is_conversation(result):
+            return None
+        return result
 
     @staticmethod
     async def _random_chunk(store: object) -> Any:
@@ -453,6 +480,27 @@ def _is_distilled(hit: Any) -> bool:
     section = str(meta.get("section", "")) if isinstance(meta, dict) else ""
     leaf = section.rsplit(">", 1)[-1].strip()
     return leaf.startswith(DISTILLED_SECTIONS)
+
+
+def _is_conversation(hit: Any) -> bool:
+    """Whether ``hit`` comes from a visitor conversation, which is never mused on."""
+    source = str(getattr(hit, "source", "") or "")
+    meta = getattr(hit, "meta", None)
+    kind = str(meta.get("kind", "")) if isinstance(meta, dict) else ""
+    return source.startswith("conversations/") or kind == "conversation"
+
+
+def _interrupted(speaker: Any, task: asyncio.Task[None]) -> bool:
+    """Whether a reflection's playback was cut short (cancelled or stopped)."""
+    if task.cancelled():
+        return True
+    was_stopped = getattr(speaker, "was_stopped", None)
+    if not callable(was_stopped):
+        return False
+    try:
+        return bool(was_stopped(task))
+    except Exception:
+        return False
 
 
 def _excerpt(text: str) -> str:

@@ -16,6 +16,7 @@ from gaia.api.webhooks import MAX_SIGNATURE_AGE_S, SIGNATURE_HEADER, verify_sign
 from gaia.config import Settings
 from gaia.main import create_app
 from gaia.rag.chunker import parse_front_matter
+from gaia.rag.store import CONVERSATIONS_COLLECTION
 
 SECRET = "webhook-secret"
 CONVERSATION_ID = "conv_0123456789abcdef"
@@ -215,8 +216,27 @@ def test_a_nasty_conversation_id_cannot_escape_the_directory(
     assert written.parent == (settings.data_dir / "conversations").resolve()
 
 
-def test_without_a_secret_the_webhook_is_open(tmp_path: Path) -> None:
+def test_without_a_secret_the_webhook_is_open_when_unsigned_is_allowed(tmp_path: Path) -> None:
     settings = Settings(
+        sphere_driver="null",
+        projection_driver="null",
+        heartbeat_enabled=False,
+        embedder="hash",
+        chroma_dir=tmp_path / "chroma",
+        knowledge_dir=tmp_path / "knowledge",
+        data_dir=tmp_path / "data",
+        scenes_dir="scenes",
+        elevenlabs_webhook_secret="",
+        webhook_allow_unsigned=True,
+        ingest_on_webhook=False,
+    )
+    with TestClient(create_app(settings)) as client:
+        assert post(client, payload()).status_code == 200
+
+
+def test_without_a_secret_the_webhook_is_disabled_by_default(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
         sphere_driver="null",
         projection_driver="null",
         heartbeat_enabled=False,
@@ -229,7 +249,11 @@ def test_without_a_secret_the_webhook_is_open(tmp_path: Path) -> None:
         ingest_on_webhook=False,
     )
     with TestClient(create_app(settings)) as client:
-        assert post(client, payload()).status_code == 200
+        response = post(client, payload())
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Webhook disabled"
+    assert not (settings.knowledge_dir / "conversations").exists()
+    assert not (settings.data_dir / "conversations").exists()
 
 
 def test_the_transcript_is_ingestable(client: TestClient, settings: Settings) -> None:
@@ -252,8 +276,9 @@ def test_the_transcript_is_ingestable(client: TestClient, settings: Settings) ->
     assert chunks[0].title == f"Conversation 2025-08-12 {CONVERSATION_ID[:8]}"
 
 
-def test_the_transcript_is_ingested_in_the_background(tmp_path: Path) -> None:
-    """With ``ingest_on_webhook`` on, the new conversation becomes searchable."""
+def test_the_transcript_is_ingested_apart_from_the_knowledge(tmp_path: Path) -> None:
+    """With ``ingest_on_webhook`` on, the conversation is indexed in its own
+    collection — and never surfaces in the knowledge search."""
     settings = Settings(
         sphere_driver="null",
         projection_driver="null",
@@ -276,16 +301,25 @@ def test_the_transcript_is_ingested_in_the_background(tmp_path: Path) -> None:
         )
         assert response.json()["ingesting"] is True
 
-        results: list[dict] = []
+        store = client.app.state.store
+        conversations = store.sibling(CONVERSATIONS_COLLECTION)
+        indexed: set[str] = set()
         deadline = time.monotonic() + 10
-        while not results and time.monotonic() < deadline:
+        while not indexed and time.monotonic() < deadline:
             time.sleep(0.05)
-            hits = client.post(
-                "/tools/knowledge_search",
-                json={"query": "fire"},
-                headers={"X-Gaia-Tool-Secret": SECRET},
-            )
-            results = hits.json()["results"]
+            indexed = {s for s in conversations.sources() if s.startswith("conversations/")}
 
-    assert results, "the background ingest never made the transcript searchable"
-    assert results[0]["title"] == f"Conversation 2025-08-12 {CONVERSATION_ID[:8]}"
+        hits = client.post(
+            "/tools/knowledge_search",
+            json={"query": "fire"},
+            headers={"X-Gaia-Tool-Secret": SECRET},
+        )
+        results = hits.json()["results"]
+
+    assert indexed, "the background ingest never indexed the transcript"
+    assert not any(source.startswith("conversations/") for source in store.sources())
+    assert not any(
+        str(result.get("source", "")).startswith("conversations/")
+        or result.get("title") == f"Conversation 2025-08-12 {CONVERSATION_ID[:8]}"
+        for result in results
+    )

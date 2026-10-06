@@ -914,3 +914,18 @@ async def test_a_voice_that_dies_between_sentences_returns_to_listening(
     await feed_all(loop, ONE_UTTERANCE)
     await until(lambda: len(brain.asked) == 2)
     await loop.stop()
+
+
+async def test_a_segment_dropped_during_a_reflection_is_announced(
+    settings: Settings, bus: EventBus
+) -> None:
+    """Her own voice during a reflection never becomes a turn — and says so, without text."""
+    clock = FakeClock()
+    loop, _speaker, _player, brain, _task = await reflecting(settings, bus, clock)
+    await feed_all(loop, [*tone(20), *silence(15)])
+
+    dropped = [dict(e.data) for e in bus.history(200) if e.type == "segment_dropped"]
+    assert [e["reason"] for e in dropped] == ["busy"]
+    assert set(dropped[0]) <= {"reason", "duration_s", "ts"}
+    assert brain.asked == []
+    await loop.stop()

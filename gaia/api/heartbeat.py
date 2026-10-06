@@ -25,6 +25,9 @@ router = APIRouter(tags=["heartbeat"])
 #: How often the SSE stream emits an unsolicited ``vitals`` event.
 VITALS_INTERVAL_S = 2.0
 
+#: Longest the SSE loop waits before checking for a disconnect or a shutdown.
+POLL_S = 0.5
+
 
 @router.get("/heartbeat")
 async def heartbeat(request: Request) -> dict[str, Any] | None:
@@ -59,13 +62,15 @@ async def _events(request: Request) -> AsyncIterator[str]:
     last_vitals = 0.0
     try:
         while True:
-            if await request.is_disconnected():
+            if _stopping(request) or await request.is_disconnected():
                 break
             now = time.monotonic()
             if now - last_vitals >= VITALS_INTERVAL_S:
                 last_vitals = now
                 yield _frame("vitals", await app_state.vitals(request))
-            timeout = max(0.05, VITALS_INTERVAL_S - (time.monotonic() - last_vitals))
+            # Never wait longer than POLL_S, so a stopping server is noticed quickly.
+            remaining = VITALS_INTERVAL_S - (time.monotonic() - last_vitals)
+            timeout = min(POLL_S, max(0.05, remaining))
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=timeout)
             except TimeoutError:
@@ -75,6 +80,11 @@ async def _events(request: Request) -> AsyncIterator[str]:
         raise
     finally:
         bus.unsubscribe(queue)
+
+
+def _stopping(request: Request) -> bool:
+    """Whether the server is shutting down (set by ``GaiaServer.handle_exit``)."""
+    return bool(getattr(request.app.state, "stopping", False))
 
 
 def _frame(event_type: str, payload: Any) -> str:

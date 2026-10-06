@@ -18,6 +18,8 @@ Exposed as the ``gaia-prep`` CLI.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import logging
 import re
 import shutil
@@ -33,6 +35,9 @@ import yaml
 from pydantic import BaseModel, Field
 
 from gaia.config import Settings, get_settings
+from gaia.rag import schema
+from gaia.rag.distill import distill_long
+from gaia.rag.formats import SUPPORTED, merge_turns, parse_file
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +64,13 @@ EDGE_CHARS = 500
 
 ACTION_CONVERTED = "converted"
 ACTION_SKIPPED_DUPLICATE = "skipped-duplicate"
+ACTION_SKIPPED_IMPORTED = "skipped-imported"
+ACTION_FAILED = "failed"
+ACTION_DISTILLED = "distilled"
+
+#: Folder (below the knowledge dir) that ``gaia-prep`` without paths also scans.
+INBOX_DIR = "inbox"
+MANIFEST_FILE = "prep_manifest.json"
 
 _ZERO_WIDTH = re.compile("[\u200b\u200c\u200d\u2060\ufeff]")
 _WHITESPACE = re.compile(r"\s+")
@@ -424,6 +436,7 @@ class FileReport(BaseModel):
     output: str = ""
     duplicate_of: str = ""
     distilled: bool = False
+    error: str = ""
 
 
 class PrepReport(BaseModel):
@@ -439,6 +452,14 @@ class PrepReport(BaseModel):
     @property
     def skipped(self) -> int:
         return sum(1 for file in self.files if file.action == ACTION_SKIPPED_DUPLICATE)
+
+    @property
+    def already_imported(self) -> int:
+        return sum(1 for file in self.files if file.action == ACTION_SKIPPED_IMPORTED)
+
+    @property
+    def failed(self) -> int:
+        return sum(1 for file in self.files if file.action == ACTION_FAILED)
 
 
 class _Document(BaseModel):
@@ -556,6 +577,310 @@ def _container_of(document: _Document, documents: list[_Document]) -> _Document 
     return None
 
 
+# ------------------------------------------------------------- tree import
+
+
+def _is_ignored(path: Path) -> bool:
+    name = path.name
+    return name.startswith((".", "~$")) or name == schema.META_FILE
+
+
+def _collect(paths: list[Path | str]) -> list[tuple[Path, Path | None]]:
+    """Return ``(file, root)`` pairs; ``root`` is the given directory (``None`` for a file)."""
+    found: list[tuple[Path, Path | None]] = []
+    seen: set[Path] = set()
+    for raw in paths:
+        path = Path(raw)
+        if path.is_dir():
+            for file in sorted(path.rglob("*")):
+                relative = file.relative_to(path)
+                if not file.is_file() or any(_is_ignored(Path(part)) for part in relative.parts):
+                    continue
+                if file.suffix.lower() not in SUPPORTED or file in seen:
+                    continue
+                seen.add(file)
+                found.append((file, path))
+        elif path.is_file():
+            if not _is_ignored(path) and path not in seen:
+                seen.add(path)
+                found.append((path, None))
+        else:
+            logger.warning("%s does not exist", path)
+            found.append((path, None))
+    return found
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _load_manifest(path: Path) -> dict[str, str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def _save_manifest(path: Path, manifest: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    temp.replace(path)
+
+
+def _raw_relative(file: Path, root: Path | None, knowledge_dir: Path) -> Path:
+    """Where below ``knowledge/raw/`` an original goes: its path below the knowledge
+    dir if it lives there, else below the parent of the given directory."""
+    try:
+        return file.resolve().relative_to(knowledge_dir.resolve())
+    except ValueError:
+        pass
+    if root is not None:
+        return Path(root.name) / file.relative_to(root)
+    return Path(file.name)
+
+
+_GENERIC_SPEAKER = re.compile(r"^speaker[\s_-]*\d+$", re.IGNORECASE)
+
+
+def _turn_speakers(turns: list[Any]) -> list[str]:
+    """Distinct real speaker names in order of first appearance (no ``Speaker 1``)."""
+    names: list[str] = []
+    for turn in turns:
+        name = (turn.speaker or "").strip()
+        if name and not _GENERIC_SPEAKER.match(name) and name not in names:
+            names.append(name)
+    return names
+
+
+def _build_document(
+    file: Path, root: Path | None, defaults: dict[str, Any]
+) -> tuple[dict[str, Any], str]:
+    """Parse ``file`` and return ``(meta, body)`` (priority: overrides > file > folder > guess)."""
+    parsed = parse_file(file)
+    texts = [turn.text for turn in parsed.turns if turn.text.strip()]
+    if not texts:
+        raise ValueError(f"no text found in {file.name}")
+    guessed = guess_meta(file.name, texts)
+    structured = any(turn.speaker or turn.start_s is not None for turn in parsed.turns)
+
+    turns = list(parsed.turns)
+    title = str(parsed.meta.get("title") or parsed.title or "").strip()
+    if not title:
+        title = clean_stem(file.name)
+        first = turns[0]
+        if (
+            not structured
+            and guessed["title_from_body"]
+            and not first.speaker
+            and first.start_s is None
+        ):
+            title = guessed["title"]
+            turns = turns[1:]  # the heading became the title
+
+    meta: dict[str, Any] = {"source": f"{file.suffix.lower().lstrip('.')}-import"}
+    meta["original"] = file.name
+    if guessed.get("date"):
+        meta["date"] = guessed["date"]
+    if root is not None:
+        meta.update(schema.folder_defaults(file, root))
+    for layer in (parsed.meta, defaults):
+        meta.update({k: v for k, v in layer.items() if v not in (None, "", [])})
+    meta["title"] = defaults.get("title") or title
+    if not meta.get("speakers"):
+        names = _turn_speakers(turns)
+        if names:
+            meta["speakers"] = names
+
+    if structured:
+        body = schema.turns_to_markdown(merge_turns(turns))
+    else:
+        body = "\n\n".join(reflow([turn.text for turn in turns]))
+    return meta, body
+
+
+def prep_tree(
+    paths: list[Path | str],
+    knowledge_dir: Path | str,
+    *,
+    defaults: dict[str, Any] | None = None,
+    distill_enabled: bool = False,
+    dry_run: bool = False,
+    move: bool = True,
+    settings: Settings | None = None,
+    client: Any | None = None,
+) -> PrepReport:
+    """Import files and folder trees of any supported format as session files.
+
+    Metadata priority: ``defaults`` (CLI overrides) > the file's own front matter
+    > ``_meta.yaml``/folder defaults > guessed.  Each file is imported once: the
+    sha256 of the original maps to its output in ``data/prep_manifest.json``.
+    A failing file is reported as ``failed`` and never stops the run.
+    """
+    knowledge = Path(knowledge_dir)
+    overrides = {k: v for k, v in (defaults or {}).items() if v not in (None, "")}
+    report = PrepReport(dry_run=dry_run)
+    files = _collect(paths)
+    if not files:
+        return report
+
+    settings = settings or get_settings()
+    manifest_path = Path(settings.data_dir) / MANIFEST_FILE
+    manifest = _load_manifest(manifest_path)
+
+    owned_client = None
+    if distill_enabled and client is None:
+        owned_client = httpx.Client(timeout=DISTILL_TIMEOUT_S)
+        client = owned_client
+    try:
+        for file, root in files:
+            entry = FileReport(original=file.name)
+            report.files.append(entry)
+            try:
+                digest = _sha256(file)
+                known = manifest.get(digest)
+                if known and (knowledge / known).exists():
+                    entry.action = ACTION_SKIPPED_IMPORTED
+                    entry.output = known
+                    continue
+                meta, body = _build_document(file, root, overrides)
+                model = schema.SessionMeta.model_validate(meta)
+                entry.title, entry.date = model.title, model.date
+                entry.words = len(body.split())
+                if dry_run:
+                    entry.output = (
+                        schema.session_path(knowledge, model).relative_to(knowledge).as_posix()
+                    )
+                    continue
+                distilled = None
+                if distill_enabled:
+                    distilled = distill_long(
+                        body,
+                        model.title,
+                        client,
+                        api_key=settings.openrouter_api_key,
+                        model=settings.distill_model or settings.llm_model,
+                        section_words=settings.distill_section_words,
+                        concurrency=settings.distill_concurrency,
+                    )
+                written = schema.write_session(knowledge, model, body, distilled)
+                entry.output = written.relative_to(knowledge).as_posix()
+                entry.distilled = distilled is not None
+                manifest[digest] = entry.output
+                _save_manifest(manifest_path, manifest)
+                if move:
+                    _move_original(file, _raw_relative(file, root, knowledge), knowledge)
+            except Exception as exc:
+                logger.warning("could not import %s", file, exc_info=True)
+                entry.action = ACTION_FAILED
+                entry.error = str(exc) or type(exc).__name__
+    finally:
+        if owned_client is not None:
+            owned_client.close()
+    return report
+
+
+def _move_original(file: Path, relative: Path, knowledge_dir: Path) -> Path:
+    """Move a consumed original to ``<knowledge_dir>/raw/<relative>``."""
+    if relative.parts and relative.parts[0] == RAW_DIR:
+        return file  # already archived
+    target_dir = knowledge_dir / RAW_DIR / relative.parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = _free_path(target_dir, relative.stem, relative.suffix)
+    shutil.move(str(file), target)
+    return target
+
+
+def distill_missing(
+    knowledge_dir: Path | str,
+    *,
+    dry_run: bool = False,
+    settings: Settings | None = None,
+    client: Any | None = None,
+) -> PrepReport:
+    """Distil every ``sessions/**/*.md`` that has no ``## Summary`` yet.
+
+    The distillation is inserted right after the ``# Title`` line.
+    """
+    knowledge = Path(knowledge_dir)
+    report = PrepReport(dry_run=dry_run)
+    sessions = knowledge / SESSIONS_DIR
+    if not sessions.is_dir():
+        return report
+    todo: list[tuple[Path, str]] = []
+    for path in sorted(sessions.rglob("*.md")):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if not re.search(r"^## Summary\s*$", text, re.MULTILINE):
+            todo.append((path, text))
+    if not todo:
+        return report
+
+    settings = settings or get_settings()
+    owned_client = None
+    if not dry_run and client is None:
+        owned_client = httpx.Client(timeout=DISTILL_TIMEOUT_S)
+        client = owned_client
+    try:
+        for path, text in todo:
+            entry = FileReport(
+                original=path.relative_to(knowledge).as_posix(), action=ACTION_DISTILLED
+            )
+            report.files.append(entry)
+            if dry_run:
+                continue
+            try:
+                front, body = _split_front_matter(text)
+                title_match = re.search(r"^# (.+)$", body, re.MULTILINE)
+                title = title_match.group(1).strip() if title_match else path.stem
+                transcript = body.split("## Transcript", 1)[-1] if "## Transcript" in body else body
+                entry.title = title
+                entry.words = len(transcript.split())
+                distilled = distill_long(
+                    transcript.strip(),
+                    title,
+                    client,
+                    api_key=settings.openrouter_api_key,
+                    model=settings.distill_model or settings.llm_model,
+                    section_words=settings.distill_section_words,
+                    concurrency=settings.distill_concurrency,
+                )
+                if not distilled:
+                    entry.action = ACTION_FAILED
+                    entry.error = "no distillation"
+                    continue
+                if title_match:
+                    end = title_match.end()
+                    body = f"{body[:end]}\n\n{distilled.strip()}\n{body[end:]}"
+                else:
+                    body = f"{distilled.strip()}\n\n{body}"
+                path.write_text(front + body, encoding="utf-8")
+                entry.distilled = True
+            except Exception as exc:
+                logger.warning("could not distil %s", path, exc_info=True)
+                entry.action = ACTION_FAILED
+                entry.error = str(exc) or type(exc).__name__
+    finally:
+        if owned_client is not None:
+            owned_client.close()
+    return report
+
+
+def _split_front_matter(text: str) -> tuple[str, str]:
+    """Split ``text`` into ``(front matter block incl. fences, rest)``."""
+    match = re.match(r"\A---\s*\n.*?\n---[ \t]*\n", text, re.DOTALL)
+    if not match:
+        return "", text
+    return text[: match.end()], text[match.end() :]
+
+
 # ------------------------------------------------------------------------ CLI
 
 
@@ -567,12 +892,17 @@ def format_report(report: PrepReport) -> list[str]:
         + (f"  -> {file.output}" if file.output else "")
         + (f"  (in {file.duplicate_of})" if file.duplicate_of else "")
         + ("  +distilled" if file.distilled else "")
+        + (f"  ({file.error})" if file.error else "")
         for file in report.files
     ]
     summary = (
         f"{len(report.files)} file(s): {report.converted} converted, "
         f"{report.skipped} skipped as duplicate"
     )
+    if report.already_imported:
+        summary += f", {report.already_imported} already imported"
+    if report.failed:
+        summary += f", {report.failed} failed"
     lines.append(f"{summary} — dry run, nothing written" if report.dry_run else summary)
     return lines
 
@@ -581,10 +911,31 @@ def main(argv: list[str] | None = None) -> int:
     """``gaia-prep`` entry point."""
     parser = argparse.ArgumentParser(
         prog="gaia-prep",
-        description="Convert raw .docx transcripts into ingestable markdown sessions",
+        description="Convert transcripts (txt, md, docx, srt, vtt, json) and folder trees "
+        "into ingestable markdown sessions",
+    )
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        type=Path,
+        help="files or folders to import; without any: top-level .docx files and knowledge/inbox/",
+    )
+    parser.add_argument("--event", default=None, help="event name for every imported file")
+    parser.add_argument("--date", default=None, help="date (YYYY-MM-DD) for every imported file")
+    parser.add_argument("--location", default=None, help="location for every imported file")
+    parser.add_argument("--language", default=None, help="language code for every imported file")
+    parser.add_argument("--speakers", default=None, help='comma separated, e.g. "Anna,Ben"')
+    parser.add_argument("--session", default=None, help="session label for every imported file")
+    parser.add_argument(
+        "--keep", action="store_true", help="leave the originals in place (no move to raw/)"
     )
     parser.add_argument(
         "--distill", action="store_true", help="add an LLM summary, themes and key statements"
+    )
+    parser.add_argument(
+        "--distill-missing",
+        action="store_true",
+        help="distil every sessions/**/*.md that has no '## Summary' yet",
     )
     parser.add_argument("--dry-run", action="store_true", help="report only, write nothing")
     parser.add_argument(
@@ -596,14 +947,53 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=settings.log_level.upper(), format="%(levelname)s %(name)s: %(message)s"
     )
-    report = prep_run(
-        args.knowledge_dir or settings.knowledge_dir,
-        distill_enabled=args.distill,
-        dry_run=args.dry_run,
-        settings=settings,
-    )
-    for line in format_report(report):
-        print(line)
+    knowledge_dir = args.knowledge_dir or settings.knowledge_dir
+    overrides = {
+        key: getattr(args, key)
+        for key in ("event", "date", "location", "language", "speakers", "session")
+        if getattr(args, key) is not None
+    }
+
+    reports: list[PrepReport] = []
+    if args.paths:
+        reports.append(
+            prep_tree(
+                args.paths,
+                knowledge_dir,
+                defaults=overrides,
+                distill_enabled=args.distill,
+                dry_run=args.dry_run,
+                move=not args.keep,
+                settings=settings,
+            )
+        )
+    elif not args.distill_missing:
+        reports.append(
+            prep_run(
+                knowledge_dir,
+                distill_enabled=args.distill,
+                dry_run=args.dry_run,
+                settings=settings,
+            )
+        )
+        inbox = Path(knowledge_dir) / INBOX_DIR
+        if inbox.is_dir():
+            reports.append(
+                prep_tree(
+                    [inbox],
+                    knowledge_dir,
+                    defaults=overrides,
+                    distill_enabled=args.distill,
+                    dry_run=args.dry_run,
+                    move=not args.keep,
+                    settings=settings,
+                )
+            )
+    if args.distill_missing:
+        reports.append(distill_missing(knowledge_dir, dry_run=args.dry_run, settings=settings))
+    for report in reports:
+        for line in format_report(report):
+            print(line)
     return 0
 
 

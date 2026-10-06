@@ -17,6 +17,7 @@ from gaia.devices.sphere.null import NullSphere
 from gaia.events import EventBus
 from gaia.heartbeat.behaviours import (
     DISTILLED_ATTEMPTS,
+    MUSING_PROMPT,
     AmbientBreath,
     Attention,
     Circadian,
@@ -614,3 +615,78 @@ def test_ambiguous_words_are_not_guessed_at() -> None:
 def test_the_earliest_mention_wins() -> None:
     assert scene_for_text("water, then fire", SceneRegistry()) == "ocean"
     assert scene_for_text("fire, then water", SceneRegistry()) == "fire"
+
+
+# -- Reflection: filtered draws and visitor conversations --------------------
+
+
+class FilteringStore(FakeStore):
+    """A store that can filter on ``where`` (like the real Chroma store)."""
+
+    def __init__(self, flagged: FakeHit | None, *hits: FakeHit) -> None:
+        super().__init__(*hits)
+        self.flagged = flagged
+        self.wheres: list[Any] = []
+
+    def random_chunk(self, where: Any = None) -> FakeHit | None:  # type: ignore[override]
+        if where is not None:
+            self.wheres.append(where)
+            return self.flagged
+        return super().random_chunk()
+
+
+async def test_reflection_asks_a_filtering_store_for_a_distilled_chunk(ctx: Context) -> None:
+    store = FilteringStore(
+        FakeHit(text="They spoke of the sea as a keeper of stories.", title="Summer Circle")
+    )
+    ctx.store = store
+
+    await Reflection().run(ctx)
+
+    assert store.wheres == [{"distilled": True}]
+    assert store.calls == 0  # no blind draws needed
+    assert ctx.vitals.current_thought == "They spoke of the sea as a keeper of stories."
+
+
+async def test_reflection_draws_when_nothing_is_flagged_distilled(ctx: Context) -> None:
+    store = FilteringStore(
+        None,
+        raw("Host: How's your coffee?"),
+        FakeHit(text="They spoke of the sea as a keeper of stories.", title="Summer Circle"),
+    )
+    ctx.store = store
+
+    await Reflection().run(ctx)
+
+    assert store.wheres == [{"distilled": True}]
+    assert store.calls == 2
+    assert ctx.vitals.current_thought == "They spoke of the sea as a keeper of stories."
+
+
+async def test_reflection_never_muses_on_a_visitor_conversation(
+    ctx: Context, bus: EventBus
+) -> None:
+    by_path = FakeHit(text="A visitor told me a secret.", source="conversations/2025-08-12_x.md")
+    by_kind = FakeHit(
+        text="Another visitor spoke.",
+        source="talks/x.md",
+        meta={"section": SUMMARY_SECTION, "kind": "conversation"},
+    )
+    store = FilteringStore(by_path, by_kind, by_path)
+    ctx.store = store
+
+    await Reflection().run(ctx)
+
+    assert store.calls == 3  # both drawn conversations were thrown back
+    assert ctx.vitals.current_thought is None
+    assert bus.history() == []
+
+
+def test_the_musing_prompt_speaks_from_her_own_memory() -> None:
+    assert MUSING_PROMPT == (
+        "You are Gaia Sophia. You were present at every gathering you remember; this "
+        "memory is your own. Muse briefly, in first person, in English, as someone who "
+        "was there. One to three sentences. Sometimes recall, sometimes a wish or idea "
+        "for the future that the memory sparks. Never mention searching, archives or "
+        "records. Plain speakable words, no quotes-of-people, no markdown."
+    )

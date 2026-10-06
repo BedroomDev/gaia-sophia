@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     public_url: str = "http://localhost:8000"
     tool_secret: str = "change-me"
     log_level: str = "INFO"
+    #: Seconds uvicorn waits for open connections (SSE) on shutdown.
+    shutdown_grace_s: float = 3.0
+    #: Accept post-call webhooks without a signature secret (off = 404).
+    webhook_allow_unsigned: bool = False
 
     # elevenlabs
     elevenlabs_api_key: str = ""
@@ -112,6 +116,41 @@ class Settings(BaseSettings):
     stt_speculative: bool = True
     stt_early_silence_s: float = 0.3
     recall_translation_budget_s: float = 0.0
+
+    # brain
+    recall_k: int = 4
+    recall_max_chars: int = 2000
+    remember_translation_budget_s: float = 0.5
+    voice_bridge: bool = True
+    voice_max_tool_rounds: int = 2
+    voice_first_chunk_chars: int = 60
+    current_md_chars: int = 2400
+    display_image_hosts: str = ""
+
+    # search
+    search_hybrid: bool = True
+    search_min_similarity: float = 0.15
+    search_recency_weight: float = 0.1
+    search_recency_halflife_days: float = 365.0
+    conversations_searchable: bool = False
+
+    # ingest
+    chunk_max_words: int = 400
+    chunk_overlap_words: int = 60
+    embed_batch_size: int = 64
+
+    # distillation and overview
+    distill_model: str = ""  # empty = llm_model
+    distill_section_words: int = 6000
+    distill_concurrency: int = 4
+    overview_max_words: int = 350
+
+    # transcription
+    transcribe_engine: str = "auto"  # auto|scribe|whisper
+    transcribe_piece_minutes: int = 240
+    transcribe_whisper_model: str = "small"
+    transcribe_diarize: bool = True
+    transcribe_tag_audio_events: bool = False
 
     # runtime data
     data_dir: Path = Path("data")

@@ -1,32 +1,92 @@
 # Gaia Sophia
 
-Voice-driven scene orchestration for an installation: an LED sphere and a
-projection-mapped dome tent, spoken to through an ElevenLabs conversational
-agent that reaches back into the transcripts of every past session.
+Gaia Sophia is a voice-driven installation: an LED sphere, projected light and
+a mind that speaks as if it had been present at every gathering whose
+transcripts it holds. A visitor talks to her; the room follows the feeling of
+the conversation; what she says is also published as a live event stream that
+other screens can draw from.
 
-The agent talks to this server through HTTP **server tools** — when the
-conversation turns to fire, the room turns to fire; when a visitor asks what
-was said here before, the server searches the collective memory and hands back
-a passage written to be spoken aloud.
+Everything runs in one server process on one laptop.
+
+## How it fits together
+
+```
+microphone -> VAD -> Scribe (STT) -> brain (OpenRouter LLM) -> ElevenLabs TTS -> speakers
+                                        |    ^
+                                        |    '-- recall: her own memories, retrieved before each turn
+                                        '------- tools: set_scene, set_sphere, display, remember, ...
+                                                      |
+                              scenes -> devices (sphere, projection)  +  event feed (SSE)
+                                                                           |
+                                              /dashboard   /sphere   /projection   external systems
+```
+
+The conversation engine is Gaia's own (`gaia/conversation/`): an OpenRouter
+LLM as the brain, ElevenLabs Scribe for hearing (local faster-whisper as a
+fallback) and ElevenLabs for speaking (the macOS `say` voice as a fallback),
+all inside the server. The older route — an ElevenLabs conversational agent
+calling this server over webhooks — still works and is described under
+[Legacy: the ElevenLabs agent](#legacy-the-elevenlabs-agent).
+
+### Persona in three sentences
+
+She was there: every gathering and every conversation in her memory is
+something she lived through, so she speaks of it in the first person and
+never of searching or records. Memories rise on their own before each turn
+(auto-recall); the `remember` tool reaches deeper, silently, and she says only
+what actually rose — if nothing comes, she says so and invents nothing. She
+is never silent while a tool runs: a short bridge line fills the gap, and the
+room changes with `set_scene` (mood) and `set_sphere` (fine adjustment).
+
+The persona lives in `agent/prompt.md`; the brain (`gaia/conversation/brain.py`)
+and the memory helpers (`gaia/conversation/memory.py`) put it to work.
+
+### What the brain does each turn
+
+- **Auto-recall.** Before the model is called, the best `GAIA_RECALL_K` (4)
+  passages for what the visitor said are injected as her own memory, each
+  labelled with date, place, event and speakers where the file has them.
+  Most turns need no tool round at all.
+- **Tools.** `set_scene`, `set_sphere`, `remember` (parameters `about`, `who`,
+  `gathering`, `k`), `self_state`, `list_scenes` and `display`. `set_sphere`
+  with an `effect` but no colour takes the colours of the scene of the same
+  name. In the event feed and in `tools_used` the memory tool keeps the name
+  `knowledge_search` (see `docs/FEED.md`).
+- **Never silent (spoken turns).** When the model starts a tool call and
+  nothing has been said yet, a bridge line from a small pool is spoken at once
+  (`GAIA_VOICE_BRIDGE`); lines do not repeat within the last four. A spoken
+  turn makes at most `GAIA_VOICE_MAX_TOOL_ROUNDS` (2) tool rounds, then answers
+  without tools. If a turn would end with nothing but bridge lines, she also
+  says a fallback line ("I lost my thread for a moment - would you say that
+  again?").
+- **The whole in brief.** If `knowledge/CURRENT.md` exists (see
+  [`gaia-overview`](#gaia-overview--the-whole-in-brief)), its first
+  `GAIA_CURRENT_MD_CHARS` (2400) characters are appended to the system prompt.
+- **`display`.** Shows a name, one line or an image on `/projection` for a
+  few seconds. Images are only accepted from `/static/...` or from hosts in
+  `GAIA_DISPLAY_IMAGE_HOSTS`; anything else is dropped.
 
 ## What is in here
 
 | Path | What it does |
 | --- | --- |
 | `gaia/main.py` | `create_app()` and the `gaia-server` entry point |
-| `gaia/api/` | `/health`, `/tools/*` (agent server tools), `/heartbeat`, `/events` |
+| `gaia/api/` | `/health`, `/tools/*`, `/heartbeat`, `/events`, `/webhooks/*`, the pages |
+| `gaia/conversation/` | Her mind (`brain.py`, `memory.py`), ears (VAD, STT) and voice (TTS, playback) |
 | `gaia/scenes/` | Scene models, the registry and the orchestrator |
 | `gaia/devices/` | Sphere (null, WLED, MQTT) and projection (null, OSC) drivers |
-| `gaia/rag/` | Chunking, embedding, Chroma storage and semantic search |
-| `gaia/heartbeat/` | Vitals and the background behaviours that give it a pulse |
-| `gaia/conversation/` | Gaia's own mind, plus her ears and voice (`gaia-talk`) |
+| `gaia/rag/` | The knowledge pipeline: transcribe, prep, ingest, overview, eval, search |
+| `gaia/heartbeat/` | Vitals and the background behaviours that give her a pulse |
+| `gaia/static/` | `dashboard/`, `sphere/`, `projection/` and the `shared/` modules they use |
 | `scenes/*.yaml` | Scene definitions; a file overrides the builtin of the same name |
-| `knowledge/` | Transcripts to ingest (`.md` / `.txt`) |
-| `agent/tools.json` | Webhook tool definitions to push to ElevenLabs |
+| `knowledge/` | The knowledge base (see `knowledge/README.md`) |
+| `agent/` | `prompt.md` (persona) and the legacy ElevenLabs agent definition |
+| `docs/FEED.md` | The realtime event contract for other systems |
 
 ## Setup
 
-Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/). `ffmpeg` and
+`ffprobe` are needed for `gaia-transcribe`.
 
 ```bash
 uv sync                 # create .venv and install everything
@@ -41,14 +101,39 @@ uv sync --extra mqtt    # aiomqtt, for the MQTT sphere driver
 uv sync --extra stt     # faster-whisper, for transcribing on this machine
 ```
 
+All configuration lives in `gaia/config.py` and is documented field by field in
+`.env.example`. Every variable carries the `GAIA_` prefix.
+
 ## Run the server
+
+```bash
+./run.sh      # stop any old Gaia, wait for the port, start with the voice on
+./stop.sh     # stop Gaia
+```
+
+`run.sh` calls `stop.sh`, waits until the port is free, prints the URLs and
+starts `gaia-server` with `GAIA_VOICE_ENABLED=true` (a missing microphone or
+key only logs a warning). The port is `$GAIA_PORT`, else `GAIA_PORT=` from
+`.env`, else 8000 — for example `GAIA_PORT=8010 ./run.sh`. The background
+behaviours (musings, idle return) run only with `GAIA_HEARTBEAT_ENABLED=true`.
+
+The server writes its process id to `data/gaia-server.pid`. `stop.sh` sends
+TERM to that process, waits up to 10 s, then KILL; without a usable PID file it
+looks at whatever listens on the port. Before killing anything it checks that
+the process really is Gaia — it never uses `pkill -f` and leaves other
+programs on the port alone. On Ctrl-C or TERM the server tells its open event
+streams to end, so it stops within `GAIA_SHUTDOWN_GRACE_S` (3 s) even while
+`/dashboard`, `/sphere` or `/projection` are open.
+
+Without the script:
 
 ```bash
 uv run gaia-server
 ```
 
 It serves on `GAIA_HOST:GAIA_PORT` (default `0.0.0.0:8000`), applies the idle
-scene on startup and shuts the devices down again on exit.
+scene on startup and shuts the devices down again on exit. A warning is logged
+if `GAIA_TOOL_SECRET` is empty or `change-me`.
 
 Check it is alive:
 
@@ -60,96 +145,81 @@ With the default `GAIA_SPHERE_DRIVER=null` and `GAIA_PROJECTION_DRIVER=null`
 nothing is sent to real hardware — the drivers only log what they would do, so
 the whole system can be developed and demoed on a laptop.
 
-## Ingest the knowledge base
+## The pages
 
-Drop transcripts as `.md` or `.txt` into `knowledge/` (front matter with
-`title`, `date`, `event`, `speakers` is picked up), then:
+All three are plain HTML and ES modules served by the server itself: no build
+step, no CDN. They read the live event stream (`/heartbeat/stream`) and need no
+secret to look; only the dashboard's controls ask for it.
 
-```bash
-uv run gaia-ingest ingest          # chunk, embed and upsert changed files
-uv run gaia-ingest ingest --reset  # wipe the collection and start over
-uv run gaia-ingest status          # how many chunks are stored
-```
+| URL | What it is |
+| --- | --- |
+| `/dashboard` | The control panel for a human operator |
+| `/sphere` | Full-screen view of the sphere, black background, for a spare screen or tablet |
+| `/projection` | Full-screen generative projection: scenes, subtitles, text and images |
 
-Unchanged files are skipped by content hash, so re-running is cheap. With
-`GAIA_EMBEDDER=hash` this works entirely offline; switch to `openai` (and set
-`GAIA_OPENAI_API_KEY`) for embeddings good enough to search with.
+### `/dashboard`
 
-## The tool endpoints
+Vitals, the sphere, the scene buttons, the live conversation transcript, the
+event log and the thoughts stream. The controls need the tool secret, which the
+page asks for once and keeps in the browser's `localStorage`.
 
-Every `/tools/*` endpoint is `POST` with a JSON body and requires the shared
-secret in the `X-Gaia-Tool-Secret` header. Without it you get `401`.
+- **Voice**: Start and Stop for the ears, and the barge-in switch (the block
+  stays visible even when the voice is not running).
+- **Sphere**: colour, second colour, effect, brightness and speed; changes are
+  sent to `/tools/set_sphere` after a short pause and follow the sphere when
+  Gaia changes it.
+- **Latency**: the last turn's `turn_latency` numbers plus the mean of the
+  last ten.
+- **ignored: N**: how many segments were heard but not turned into a turn
+  (`segment_dropped`), with the last reason.
+- Links to `/sphere` and `/projection`.
 
-```bash
-SECRET=$(grep GAIA_TOOL_SECRET .env | cut -d= -f2)
-H="X-Gaia-Tool-Secret: $SECRET"
+### `/sphere`
 
-# Which scenes exist?
-curl -s -X POST localhost:8000/tools/list_scenes -H "$H" | jq
+Cursor hidden, double click for fullscreen, and the screen is kept awake where
+the browser allows it. It follows scene, sphere, beat and session state live.
 
-# Set the room on fire, over three seconds
-curl -s -X POST localhost:8000/tools/set_scene -H "$H" \
-  -H "Content-Type: application/json" \
-  -d '{"scene": "fire", "transition_seconds": 3}' | jq
+| Parameter | Effect |
+| --- | --- |
+| `?size=60` | sphere size; a number means `vmin`, `vw`, `vh`, `px` and `%` also work (default `min(80vmin)`) |
+| `?label=1` | shows the current effect and brightness |
 
-# Nudge a single property without leaving the scene
-curl -s -X POST localhost:8000/tools/set_sphere -H "$H" \
-  -H "Content-Type: application/json" \
-  -d '{"brightness": 0.25, "speed": 0.1}' | jq
+### `/projection`
 
-# What is showing right now?
-curl -s -X POST localhost:8000/tools/current_state -H "$H" | jq
+A canvas that draws the scene Gaia is in (idle, fire, ocean, forest, cosmos,
+heart), crossfading on `scene_changed`, coloured by the sphere colours, pulsing
+with `beat`, modulated by `vitals` and `session_state`. It also renders her
+words: a `thought` as small italic text, the spoken reply as subtitles (from
+`agent_utterance_delta`), and `display` as large centred text and/or an image.
+It respects `prefers-reduced-motion` and caps the device pixel ratio at 2.
 
-# Search everything that was ever said here
-curl -s -X POST localhost:8000/tools/knowledge_search -H "$H" \
-  -H "Content-Type: application/json" \
-  -d '{"query": "what did people say about grief", "k": 5}' | jq
+| Key | Action |
+| --- | --- |
+| `F` (or double click) | fullscreen |
+| `H` (or `?`) | show or hide the help |
+| `W` | corner-pin editing: drag the four corners |
+| `Tab` / arrow keys | while pinning: pick a corner / nudge it 1 px (`Shift`: 10 px) |
+| `R` | while pinning: reset the corners |
+| `Esc` | close help and leave corner-pin mode |
 
-# How are you?
-curl -s -X POST localhost:8000/tools/self_state -H "$H" | jq
+The corner positions are kept in the browser's `localStorage`, so they survive
+reloads. This is a four-corner perspective pin applied with a CSS transform;
+there is no mesh warp or edge blending.
 
-# Are your ears open?
-curl -s -X POST localhost:8000/tools/voice -H "$H" \
-  -H "Content-Type: application/json" -d '{"action": "status"}' | jq
-```
-
-Read-only endpoints need no secret:
-
-```bash
-curl -s localhost:8000/health | jq
-curl -s localhost:8000/heartbeat | jq
-curl -s "localhost:8000/events?n=20" | jq
-curl -N localhost:8000/heartbeat/stream       # server-sent events, live
-```
-
-Interactive API docs are at `http://localhost:8000/docs`.
-
-## Connecting the ElevenLabs agent
-
-`agent/tools.json` holds the six webhook tool definitions the agent needs. The
-URLs contain `{{GAIA_PUBLIC_URL}}` and `{{GAIA_TOOL_SECRET}}`, which are
-substituted from the settings when the tools are pushed:
-
-```bash
-uv run gaia-agent pull        # refresh agent/elevenlabs_agent.json
-uv run gaia-agent sync-tools  # create/update the webhook tools and attach them
-uv run gaia-agent push        # push prompt, llm, temperature, first message
-```
-
-`GAIA_PUBLIC_URL` must be an address ElevenLabs can actually reach, so during
-development put a tunnel in front of the server (`cloudflared tunnel --url
-http://localhost:8000` or `ngrok http 8000`) and set `GAIA_PUBLIC_URL` to the
-public https URL it prints.
+| Parameter | Effect |
+| --- | --- |
+| `?captions=0` | no subtitles |
+| `?user=1` | also show what the visitor says |
+| `?debug=1` | test hooks: keys `1`-`6` switch scenes |
 
 ## Voice
 
 Gaia listens and answers out loud in the same process that runs everything
 else, so a spoken conversation moves the sphere and lands on the event stream
-(`user_utterance`, `agent_utterance`, `session_state`) the projection system is
-already watching — see `docs/FEED.md`.
+(`user_utterance`, `agent_utterance`, `session_state`) — see `docs/FEED.md`.
 
 ```bash
-GAIA_VOICE_ENABLED=true
+GAIA_VOICE_ENABLED=true     # or use ./run.sh, which sets it
 ```
 
 With that set, the server opens the microphone on startup. If there is no
@@ -166,14 +236,16 @@ curl -s -X POST localhost:8000/tools/voice -H "$H" \
 #  "barge_in": true}
 ```
 
+(`$H` is set in [The tool endpoints](#the-tool-endpoints).)
+
 ### Being interrupted
 
-Talking over her cuts her off mid-sentence. In a dome the speakers stand next
+Talking over her cuts her off mid-sentence. In a room the speakers stand next
 to the microphone, so she hears herself: `GAIA_BARGE_IN_GRACE_S` ignores the
 opening seconds of a reply and `GAIA_BARGE_IN_MIN_SPEECH_S` waits for an
 unbroken run of voice before believing anybody is really there. If she still
 interrupts herself, take interruption away — from `.env` with
-`GAIA_BARGE_IN_ENABLED=false`, or while she runs:
+`GAIA_BARGE_IN_ENABLED=false`, from the dashboard, or while she runs:
 
 ```bash
 curl -s -X POST localhost:8000/tools/voice -H "$H" \
@@ -216,6 +288,8 @@ transcribes locally and answers in the macOS system voice.
 | **TTS — macOS `say`** | macOS | `GAIA_TTS=say` |
 | **TTS — silent** | nothing; she prints instead of speaking | `GAIA_TTS=none` |
 
+The brain needs `GAIA_OPENROUTER_API_KEY` (model: `GAIA_LLM_MODEL`).
+
 `auto` reaches for ElevenLabs when the key (and, for speech, the voice id) is
 there, and otherwise stays on this machine. One `INFO` line at startup says
 which it chose and why.
@@ -235,7 +309,7 @@ The spoken path, end to end:
 
 1. The visitor stops talking; after `GAIA_MIN_SILENCE_S` of quiet the turn ends. Silence longer than `GAIA_STT_EARLY_SILENCE_S` is already transcribed in the background.
 2. Scribe returns the transcript while knowledge recall runs against the cache, never waiting on a translation.
-3. The LLM streams its answer; each finished sentence is handed on at once.
+3. The LLM streams its answer; each finished sentence is handed on at once. The first chunk is cut at `GAIA_VOICE_FIRST_CHUNK_CHARS` (60) characters at most, and a bridge line is spoken the moment a tool call begins, so the first words do not wait for a tool.
 4. ElevenLabs speaks sentence by sentence (HTTP streaming), so the first words play while the rest is still being written.
 5. Playback is one continuous output stream per reply; she stays in `speaking` until it has really finished.
 
@@ -257,26 +331,33 @@ the endpoint. To compare before and after in the same room, run once with
 | `GAIA_ELEVENLABS_TTS_MODEL` | `eleven_flash_v2_5` by default; trade speed against quality |
 | `GAIA_STT_SPECULATIVE` | transcribe during the silence window and keep the result if the visitor stays quiet |
 | `GAIA_STT_EARLY_SILENCE_S` | how much silence (0.3 s) before that speculative transcription starts |
-| `GAIA_RECALL_TRANSLATION_BUDGET_S` | how long recall may wait for a translation (0 = never) |
+| `GAIA_RECALL_TRANSLATION_BUDGET_S` | how long auto-recall may wait for a translation (0 = never) |
+| `GAIA_REMEMBER_TRANSLATION_BUDGET_S` | how long the `remember` tool may wait for one (0.5 s) |
+| `GAIA_VOICE_FIRST_CHUNK_CHARS` | longest first spoken chunk (60) |
+| `GAIA_VOICE_BRIDGE` / `GAIA_VOICE_MAX_TOOL_ROUNDS` | the bridge line and the tool-round limit of a spoken turn |
 | `GAIA_MIN_SILENCE_S` | end-of-turn silence (0.8 s); shorter cuts off people who pause to think and changes how music blips merge into segments, so retune the music filters if you lower it |
 
 ### Voice reflections
 
 Left alone, Gaia can say one of her idle reflections out loud. It is off by
-default, because unasked sound on the dome speakers and the TTS cost should be a
+default, because unasked sound on the speakers and the TTS cost should be a
 deliberate choice:
 
 ```bash
+GAIA_HEARTBEAT_ENABLED=true
 GAIA_REFLECTION_VOICE=true
 ```
 
-Only her own musings are spoken, never raw excerpts, and only whole sentences up
-to 320 characters. At most one is spoken every
-`GAIA_REFLECTION_VOICE_MIN_INTERVAL_MINUTES` (10), and only after
-`GAIA_REFLECTION_VOICE_QUIET_AFTER_S` (120) seconds without any interaction. It
-never starts while a visitor is being heard or answered, and she does not
-wake herself with it: the microphone treats a reflection like her own speech.
-The feed shows `reflection_voice` events and `spoken: true` on the `thought`.
+A reflection starts from a passage of a distilled session (its summary,
+themes or key statements); an LLM turns it into a short musing in her own voice
+(`GAIA_REFLECTION_LLM`, needs the OpenRouter key). Only these musings are
+spoken, never raw excerpts, and only whole sentences up to 320 characters. At
+most one is spoken every `GAIA_REFLECTION_VOICE_MIN_INTERVAL_MINUTES` (10), and
+only after `GAIA_REFLECTION_VOICE_QUIET_AFTER_S` (120) seconds without any
+interaction. It never starts while a visitor is being heard or answered, and
+she does not wake herself with it: the microphone treats a reflection like her
+own speech. The feed shows `reflection_voice` events and `spoken: true` on the
+`thought`. Visitor conversations are never drawn on.
 
 ### Hearing
 
@@ -285,7 +366,8 @@ A visitor's turn ends after `GAIA_MIN_SILENCE_S` of quiet (0.8 s) or
 than `GAIA_MIN_SPEECH_S` (0.5 s) of voice is ignored as noise. Speaking while
 Gaia is talking cuts her off. After `GAIA_VOICE_SESSION_TIMEOUT_S` (90 s)
 without a word the conversation is closed and written into
-`knowledge/conversations/`, where the next ingest turns it into memory.
+`knowledge/conversations/`, where it is indexed into the separate conversation
+collection (see [Visitor conversations](#visitor-conversations)).
 
 Voice activity detection uses `webrtcvad` by default and falls back to a
 loudness threshold with an adaptive noise floor; in a room with constant
@@ -305,9 +387,306 @@ brain, and all three are worth turning up if she keeps waking to a playlist:
   much they add up to.
 - `GAIA_STT_MIN_WORDS` (2) and `GAIA_STT_MIN_CONFIDENCE` (0.4) throw the
   transcript away afterwards — a single word, or words the provider itself is
-  unsure of, never reach her. Dropped segments are logged at INFO with the
-  reason (`dropped: confidence 0.21`), so a live room can be tuned by watching
-  the log.
+  unsure of, never reach her.
+
+Every segment that is heard but does not become a turn is logged at INFO with
+the reason (`dropped: confidence 0.21`) and published as a `segment_dropped`
+event (`reason`: `empty`, `too_short`, `low_confidence`, `busy` or
+`reopen_delay`, plus the duration; never the text). The dashboard counts them
+under "ignored", so a live room can be tuned by watching either.
+
+## The knowledge pipeline
+
+Gaia's memory is a folder of markdown transcripts, `knowledge/`, indexed into a
+local Chroma database. Getting hours of recordings from a disk into that folder
+is a pipeline of small commands, each safe to run again:
+
+```
+audio / video ──> gaia-transcribe ──┐
+                                    ├──> knowledge/sessions/<event>/<title>.md
+text, docx, srt ──> gaia-prep ──────┘            |
+(vtt, json)                                      v
+                          gaia-ingest ingest [--overview]   (index it)
+                                                 |
+                                   gaia-overview build      (the whole in brief)
+                                                 |
+                                   gaia-eval run            (is search any good?)
+```
+
+Recordings enter through `gaia-transcribe`, text transcripts through
+`gaia-prep`; both write the same session files. Nothing runs automatically.
+
+### `gaia-transcribe` — audio and video to sessions
+
+```bash
+uv run gaia-transcribe ~/recordings/up-games --recursive --dry-run   # durations and cost, no upload
+uv run gaia-transcribe ~/recordings/up-games --recursive --date 2025-07-10 --location Cork
+```
+
+Each recording is converted with `ffmpeg` to Opus mono at 24 kbit/s and cut into
+pieces of `GAIA_TRANSCRIBE_PIECE_MINUTES` (240). Each piece goes to ElevenLabs
+Scribe (`scribe_v2`, with speaker diarisation and word timestamps) or, without
+an ElevenLabs key, to a local faster-whisper model (`uv sync --extra stt`; no
+speaker labels). `GAIA_TRANSCRIBE_ENGINE` (`auto`, `scribe`, `whisper`) or
+`--engine` chooses.
+
+- **Cost and limits.** Scribe costs about $0.22 per hour of audio, so roughly
+  $66 for 300 hours. Scribe accepts files up to 3 GB and 10 hours; the 24 kbit
+  Opus pieces stay far below both. `--dry-run` prints the duration and the
+  estimate per file and uploads nothing.
+- **Resumable.** The answer for every finished piece is cached under
+  `data/transcribe/`, and a written session is recorded in
+  `data/transcribe/manifest.json`; an interrupted run picks up where it
+  stopped and never pays for a piece twice.
+- **Speakers.** Scribe labels speakers `Speaker 1`, `Speaker 2`, ... Those ids
+  are only consistent within a piece, so from piece 2 on the transcript has a
+  `## Part n (hh:mm:ss)` heading. `--speakers "Anna,Ben"` maps the names onto
+  Speaker 1..n, but only for recordings that fit in a single piece; for longer
+  ones a warning is logged and the generic labels stay. `--num-speakers N`
+  (at most 32) gives Scribe a hint.
+- **Options.** `--event`, `--date`, `--location`, `--language` (default:
+  detect), `--session`, `--title` (default: from the filename), `--keyterms
+  FILE` (one term per line, for Scribe), `--distill` (adds a summary through
+  OpenRouter), `--recursive` (without it, only the top level of a folder).
+  A date in the filename (`YYYY-MM-DD`) is picked up; a folder's `_meta.yaml`
+  supplies defaults (see below).
+- **Exit code.** 1 if any file failed or no media file was found, 2 if the
+  run is refused with an `error: ...` message (for example an unknown
+  engine in `GAIA_TRANSCRIBE_ENGINE`), otherwise 0.
+
+### `gaia-prep` — text transcripts to sessions
+
+```bash
+uv run gaia-prep ~/transcripts/up-games              # a whole tree, any supported format
+uv run gaia-prep notes.docx --event "UP Games Cork" --date 2025-07-10
+uv run gaia-prep                                     # top-level .docx in knowledge/ + knowledge/inbox/
+```
+
+Reads `.txt`, `.md`, `.docx`, `.srt`, `.vtt` and `.json` (Scribe output,
+segment lists and plain turn lists), recursively, skipping dot-files, `~$`
+lock files and `_meta.yaml`. Each file becomes
+`knowledge/sessions/<event>/<title>.md`; speaker and time information is kept
+as `[hh:mm:ss] **Name:** Text` lines, otherwise only paragraphs are restored
+and no word is removed. Metadata comes from, in order of priority: the command
+line, the file's own front matter, `_meta.yaml` files, and guesses from the
+filename and text.
+
+- Idempotent: the sha256 of each original is recorded in
+  `data/prep_manifest.json`, so a file is imported once.
+- The originals are moved to `knowledge/raw/<their relative path>` unless you
+  pass `--keep`. A file that fails is reported and does not stop the run.
+- `--event --date --location --language --speakers "A,B" --session` apply to
+  every file of the run.
+- `--distill` adds `## Summary`, `## Themes`, `## Key statements` and
+  `## People and places` through OpenRouter (`GAIA_DISTILL_MODEL`, else
+  `GAIA_LLM_MODEL`). Long transcripts are summarised section by section and
+  combined (`GAIA_DISTILL_SECTION_WORDS`, `GAIA_DISTILL_CONCURRENCY`); a key
+  statement is kept only if it appears verbatim in the transcript.
+  `--distill-missing` does this for every session file that has no
+  `## Summary` yet — including the output of `gaia-transcribe`.
+- `--dry-run` reports without writing. `--knowledge-dir` overrides
+  `GAIA_KNOWLEDGE_DIR`.
+
+### `gaia-ingest` — index the sessions
+
+```bash
+uv run gaia-ingest ingest                  # chunk, embed and upsert new and changed files
+uv run gaia-ingest ingest --overview       # ...then rebuild CURRENT.md and INDEX.md
+uv run gaia-ingest ingest --only sessions/up-games --limit 20
+uv run gaia-ingest ingest --reset          # wipe the collection and start over
+uv run gaia-ingest status [--sources]      # what is indexed
+```
+
+Unchanged files are skipped by content hash, the manifest is saved after every
+file, and progress (`[i/n] source (chunks)`) goes to stderr, so a run that is
+stopped halfway simply continues next time. `--only PREFIX` restricts the run
+to sources whose path below `knowledge/` starts with the prefix; `--limit N`
+indexes at most N new or changed files.
+
+Only `.md` and `.txt` files are indexed. `raw/`, `inbox/`, `eval/`, dot-files,
+`README.md`, `CURRENT.md` and `INDEX.md` are skipped. A change of the index
+format (`INDEX_VERSION`, part of every file's hash) re-indexes everything on the
+next run. `status` prints JSON with chunk counts, `by_kind` and `by_event`;
+`--sources` also lists every indexed source.
+
+With `GAIA_EMBEDDER=hash` (the default) this works entirely offline but only
+matches words; for search worth the name use `GAIA_EMBEDDER=local` (the
+multilingual MiniLM model, `uv sync --extra local`, offline once cached) or
+`openai` (with `GAIA_OPENAI_API_KEY`). Chunking is `GAIA_CHUNK_MAX_WORDS` (400)
+with `GAIA_CHUNK_OVERLAP_WORDS` (60); changing either needs a re-ingest.
+
+### `gaia-overview` — the whole in brief
+
+```bash
+uv run gaia-overview build [--no-llm]
+uv run gaia-overview show
+```
+
+Writes `knowledge/INDEX.md` (events, people and themes with counts) and
+`knowledge/CURRENT.md` (at most `GAIA_OVERVIEW_MAX_WORDS`, 350, in her own
+voice). Per-session digests come from the `## Summary`, `## Themes` and
+`## People and places` sections and are cached in `data/overview/`, so only
+changed sessions are read again. With an OpenRouter key `CURRENT.md` is written
+by the LLM, one paragraph per event and then the whole; without one, or with
+`--no-llm`, a deterministic text is rendered. Visitor conversations never enter
+it. The brain appends `CURRENT.md` to its system prompt. Both files are
+gitignored.
+
+### `gaia-eval` — is search any good?
+
+```bash
+uv run gaia-eval init                   # goldfile from the sessions' key statements
+uv run gaia-eval run --mode both        # hybrid and vector side by side
+uv run gaia-eval run --min-hit 0.8      # exit 1 below this hit rate (for scripts)
+```
+
+`init` writes `knowledge/eval/gold.yaml` with known-item questions (the quotes
+under `## Key statements`; `--per-session`, `--out`, `--force`; it never
+overwrites without `--force`). Edit it freely: each entry is a question `q`,
+an optional `k` and an `expect` block (`source_contains`, `title_contains`,
+`text_contains`); a hit is correct when it satisfies every list that is given.
+`run` prints a table per mode with the hit rate and the mean reciprocal rank
+(`--mode hybrid|vector|both`, default `hybrid`; `--gold`, `--k`). It works
+against the local index and never uses the network. Exit code 2 if the goldfile
+is missing or unreadable.
+
+### Metadata
+
+Session files carry YAML front matter. Every field is optional except the title
+(which falls back to the first heading, then the file name):
+
+| Key | Meaning |
+| --- | --- |
+| `title`, `date` (`YYYY-MM-DD`), `event`, `location` | what, when, which gathering, where |
+| `speakers` | list of names |
+| `session`, `language`, `tags` | session label, language code, themes |
+| `kind` | `session`, `conversation` or `document`; guessed from the path when absent |
+| `source` | how the file came to be (`transcribe:scribe`, `docx-import`, `gaia-voice`, ...); stored in the chunk as `origin` |
+| `original`, `duration_s` | the original file name, the recording length |
+
+A folder can carry defaults in a `_meta.yaml` (any of the keys above); files
+below it inherit them, deeper `_meta.yaml` files win over higher ones, and the
+first folder below the root is the default `event`. Details and the transcript
+line format are in `knowledge/README.md`.
+
+### Search
+
+Gaia's memory search (`gaia/rag/search.py`) combines a vector search with a
+keyword search (BM25, built in memory in the background and never waited for),
+merges the two rankings by reciprocal-rank fusion and favours recent sessions
+slightly. Matches can be narrowed by event, speaker, kind and date. Until the
+keyword index is ready, search is vector-only.
+
+| setting | default | effect |
+| --- | --- | --- |
+| `GAIA_SEARCH_HYBRID` | `true` | vector + BM25; `false` = vector only |
+| `GAIA_SEARCH_MIN_SIMILARITY` | `0.15` | weakest cosine similarity that counts; ignored by the hash embedder |
+| `GAIA_SEARCH_RECENCY_WEIGHT` / `_HALFLIFE_DAYS` | `0.1` / `365` | bonus for recent sessions (0 = off) |
+| `GAIA_RECALL_K` / `GAIA_RECALL_MAX_CHARS` | `4` / `2000` | what auto-recall brings into a turn |
+| `GAIA_QUERY_TRANSLATION` / `GAIA_KNOWLEDGE_LANGUAGE` | `true` / `en` | translate a query into the language of the transcripts and search twice (needs the OpenRouter key) |
+| `GAIA_CONVERSATIONS_SEARCHABLE` | `false` | also return visitor conversations from search |
+
+### Visitor conversations
+
+What visitors say to her is stored as markdown in `knowledge/conversations/`
+and indexed into a separate Chroma collection (`gaia_conversations`, same
+directory), not into her memory of the gatherings. Recall, the `remember` tool,
+reflections, `CURRENT.md` and `gaia-eval init` never read them. Set
+`GAIA_CONVERSATIONS_SEARCHABLE=true` only if you want search to include them.
+After a conversation ends, the new file is indexed straight away
+(`GAIA_INGEST_ON_WEBHOOK`, despite its name, covers the ElevenLabs webhook only
+— the voice loop always indexes its own conversations).
+
+## The tool endpoints
+
+Every `/tools/*` endpoint is `POST` with a JSON body and requires the shared
+secret in the `X-Gaia-Tool-Secret` header. Without it you get `401`.
+
+```bash
+SECRET=$(grep GAIA_TOOL_SECRET .env | cut -d= -f2)
+H="X-Gaia-Tool-Secret: $SECRET"
+
+# Which scenes exist?
+curl -s -X POST localhost:8000/tools/list_scenes -H "$H" | jq
+
+# Set the room on fire, over three seconds
+curl -s -X POST localhost:8000/tools/set_scene -H "$H" \
+  -H "Content-Type: application/json" \
+  -d '{"scene": "fire", "transition_seconds": 3}' | jq
+
+# Nudge a single property without leaving the scene
+curl -s -X POST localhost:8000/tools/set_sphere -H "$H" \
+  -H "Content-Type: application/json" \
+  -d '{"brightness": 0.25, "speed": 0.1}' | jq
+
+# What is showing right now?
+curl -s -X POST localhost:8000/tools/current_state -H "$H" | jq
+
+# Search everything that was ever said here
+curl -s -X POST localhost:8000/tools/knowledge_search -H "$H" \
+  -H "Content-Type: application/json" \
+  -d '{"query": "what did people say about grief", "k": 5}' | jq
+
+# Put a line on the projection for 8 seconds (clear=true removes it again)
+curl -s -X POST localhost:8000/tools/display -H "$H" \
+  -H "Content-Type: application/json" \
+  -d '{"text": "Welcome home", "seconds": 8}' | jq
+
+# How are you?
+curl -s -X POST localhost:8000/tools/self_state -H "$H" | jq
+
+# Are your ears open?
+curl -s -X POST localhost:8000/tools/voice -H "$H" \
+  -H "Content-Type: application/json" -d '{"action": "status"}' | jq
+```
+
+`display` takes `text` (at most 280 characters), `image_url` (`/static/...` or
+an allowed host), `seconds` (0 to 120, shown for 3 to 120) and `clear`.
+
+Read-only endpoints need no secret:
+
+```bash
+curl -s localhost:8000/health | jq
+curl -s localhost:8000/heartbeat | jq
+curl -s "localhost:8000/events?n=20" | jq
+curl -N localhost:8000/heartbeat/stream       # server-sent events, live
+```
+
+Interactive API docs are at `http://localhost:8000/docs`. The event stream is
+documented in `docs/FEED.md`.
+
+## Legacy: the ElevenLabs agent
+
+Before Gaia had her own engine, the conversation ran in an ElevenLabs
+conversational agent that called this server over HTTP webhook tools. That
+route is optional now and still works; it is not needed for anything above.
+
+`agent/tools.json` holds the six webhook tool definitions that agent needs
+(`set_scene`, `list_scenes`, `set_sphere`, `knowledge_search`, `self_state`,
+`current_state`; there is no `display` there). The URLs contain
+`{{GAIA_PUBLIC_URL}}` and `{{GAIA_TOOL_SECRET}}`, which are substituted from the
+settings when the tools are pushed:
+
+```bash
+uv run gaia-agent pull        # refresh agent/elevenlabs_agent.json
+uv run gaia-agent sync-tools  # create/update the webhook tools and attach them
+uv run gaia-agent push        # push prompt, llm, temperature, first message
+```
+
+`GAIA_PUBLIC_URL` must be an address ElevenLabs can actually reach, so during
+development put a tunnel in front of the server (`cloudflared tunnel --url
+http://localhost:8000` or `ngrok http 8000`) and set `GAIA_PUBLIC_URL` to the
+public https URL it prints.
+
+### Post-call webhook
+
+ElevenLabs can post each finished conversation to
+`POST /webhooks/elevenlabs/post-call`; it is stored in `knowledge/conversations/`
+and indexed like any other conversation. The endpoint exists only with
+`GAIA_ELEVENLABS_WEBHOOK_SECRET` set (requests must carry a valid
+`ElevenLabs-Signature`). Without the secret it answers `404`, unless
+`GAIA_WEBHOOK_ALLOW_UNSIGNED=true` explicitly switches on unverified requests
+(development only).
 
 ## Hardware
 
@@ -335,6 +714,8 @@ GAIA_MQTT_TOPIC=gaia/sphere
 
 Publishes the sphere state as JSON to the topic. Needs `uv sync --extra mqtt`.
 
+The WLED and MQTT drivers have not yet been run against real hardware.
+
 ### Projection — OSC
 
 ```bash
@@ -344,7 +725,8 @@ GAIA_OSC_PORT=9000
 ```
 
 Sends `/gaia/scene <name>` on every scene change and `/gaia/param/<key> <value>`
-for each projection parameter.
+for each projection parameter. `/projection` needs none of this: it draws the
+scenes itself from the event feed.
 
 ## Development
 
@@ -357,5 +739,39 @@ uv run ruff format gaia tests
 Tests run against the null drivers, the hash embedder and a temporary Chroma
 directory, so nothing touches real hardware or the persisted knowledge base.
 
-All configuration lives in `gaia/config.py` and is documented field by field in
-`.env.example`.
+## Roadmap
+
+Three tracks. "Built" is what runs today; "next" and "later" are intentions,
+not promises.
+
+### Gaia herself (mind, voice)
+
+- **Built:** her own engine (OpenRouter brain, Scribe, ElevenLabs TTS) in the
+  server process; auto-recall in her own voice, `remember`, bridge lines so she
+  is never silent; streaming speech with latency numbers; barge-in and music
+  filters; idle musings, optionally spoken.
+- **Next:** turn-taking (predictive end of turn, or realtime transcription);
+  faster first words (a faster voice model); her own voice restored.
+- **Later:** the conversation engine decision — keep her own loop, or move to
+  ElevenLabs Agents via the SDK.
+
+### Collective memory (UP Games archive)
+
+- **Built:** `gaia-transcribe`, `gaia-prep`, `gaia-ingest`, `gaia-overview` and
+  `gaia-eval`; one metadata schema; hybrid search with filters; visitor
+  conversations kept apart.
+- **Next:** ingest the UP Games archive; an index of people and themes;
+  backups of the transcripts.
+- **Later:** cross-game synthesis; upload from the dashboard; visitor memory by
+  consent.
+
+### Body and visuals (sphere, projection mapping)
+
+- **Built:** `/sphere`, `/projection` with generative scenes, subtitles,
+  `display` and four-corner pinning; the dashboard as a control panel.
+- **Next:** a feed to an external mapping system (tunnel or push); mesh warp and
+  edge blend; sphere hardware bring-up (the WLED and MQTT drivers are untested).
+- **Later:** a soundscape per scene; a scene editor; presence sensing.
+
+Deployment (autostart and backups) and an offline mode are also on the list,
+without a date.

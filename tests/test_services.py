@@ -141,3 +141,106 @@ async def test_notify_survives_a_broken_heartbeat() -> None:
             raise RuntimeError("no pulse")
 
     await services.notify(Deps(heartbeat=Broken()), "user_spoke")  # must not raise
+
+
+async def test_knowledge_search_carries_when_where_and_who() -> None:
+    from gaia.rag.store import Hit
+
+    class Search:
+        async def search(self, query: str, k: int = 5) -> list[Hit]:
+            return [
+                Hit(
+                    text="We sang.",
+                    source="s.md",
+                    title="Night",
+                    meta={"date": "2025-07-10", "event": "UP Games", "speakers": "Anna"},
+                )
+            ]
+
+    result = await services.knowledge_search(Deps(search=Search()), "song")
+
+    found = result["results"][0]
+    assert found["date"] == "2025-07-10"
+    assert found["event"] == "UP Games"
+    assert found["speakers"] == "Anna"
+    assert found["location"] == ""
+    assert found["section"] == ""
+    assert found["kind"] == ""
+
+
+async def test_knowledge_search_filters_only_when_set_and_understood() -> None:
+    from gaia.rag.search import SearchFilters
+
+    class Filtered:
+        seen: list[object] = []
+
+        async def search(self, query: str, k: int = 5, *, filters: object = None) -> list:
+            Filtered.seen.append(filters)
+            return []
+
+    class Plain:
+        async def search(self, query: str, k: int = 5) -> list:
+            return []
+
+    await services.knowledge_search(Deps(search=Filtered()), "x")
+    await services.knowledge_search(Deps(search=Filtered()), "x", speaker="Anna", event="UP")
+    assert Filtered.seen[0] is None
+    assert Filtered.seen[1] == SearchFilters(event="UP", speaker="Anna")
+    # A search without filters still answers.
+    assert (await services.knowledge_search(Deps(search=Plain()), "x", kind="session"))[
+        "results"
+    ] == []
+
+
+async def test_display_publishes_text_and_allowed_images(deps: Deps) -> None:
+    result = await services.display(deps, text="  Anna  ", image_url="/static/img/a.png", seconds=1)
+
+    assert result["ok"] is True
+    assert result["text"] == "Anna"
+    assert result["image_url"] == "/static/img/a.png"
+    assert result["seconds"] == 3.0  # clamped to 3..120
+    shown = [e for e in deps.bus.history() if e.type == "display"]
+    assert shown[-1].data == {
+        "id": result["id"],
+        "text": "Anna",
+        "image_url": "/static/img/a.png",
+        "seconds": 3.0,
+        "clear": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://evil.example/x.png",
+        "http://localhost/x.png",
+        "/static/../secret.png",
+        "javascript:alert(1)",
+        "//evil.example/x.png",
+        "/data/x.png",
+    ],
+)
+async def test_display_drops_images_from_elsewhere(deps: Deps, url: str) -> None:
+    result = await services.display(deps, text="Hi", image_url=url)
+
+    assert result["ok"] is True
+    assert result["image_url"] == ""
+    assert result["image_dropped"] is True
+
+
+async def test_display_allows_listed_hosts(tmp_path: Path) -> None:
+    allowed = Settings(_env_file=None, display_image_hosts="images.example.org, cdn.example.org")
+    deps = Deps(settings=allowed)
+
+    ok = await services.display(deps, image_url="https://CDN.example.org/a.jpg", seconds=500)
+    assert ok["image_url"] == "https://CDN.example.org/a.jpg"
+    assert ok["seconds"] == 120.0
+    assert (await services.display(deps, image_url="https://other.org/a.jpg"))["ok"] is False
+
+
+async def test_display_needs_something_to_show(deps: Deps) -> None:
+    assert (await services.display(deps))["ok"] is False
+    assert (await services.display(deps, text="x" * 400))["text"] == "x" * 280
+    cleared = await services.display(deps, clear=True)
+    assert cleared["ok"] is True
+    assert cleared["clear"] is True

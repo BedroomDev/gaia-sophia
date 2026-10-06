@@ -274,3 +274,75 @@ async def test_long_musing_is_cut_at_a_sentence_end(
     await Reflection().run(on)
     assert speaker.calls[0][0] == first
     assert len(speaker.calls[0][0]) <= REFLECTION_SPOKEN_MAX_CHARS
+
+
+async def test_a_stopped_reflection_is_reported_as_interrupted(
+    clock: FakeClock, bus: EventBus
+) -> None:
+    """A stopped player ends the playback normally, not cancelled — still an interruption."""
+    from gaia.conversation.speech import Speaker
+
+    class Voice:
+        audio_format = "wav"
+
+        async def synth(self, text: str) -> bytes:
+            return b"RIFF"
+
+        async def aclose(self) -> None: ...
+
+    class Player:
+        def __init__(self) -> None:
+            self.done = asyncio.Event()
+
+        async def play(self, audio: bytes, fmt: str) -> None:
+            await self.done.wait()  # returns normally once stopped
+
+        async def stop(self) -> None:
+            # Like a real device: stopping lets the playback run out before returning.
+            self.done.set()
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+    speaker = Speaker(Voice(), Player())
+    ctx = make_ctx(clock, bus, speaker, reflection_voice=True)
+    await Reflection().run(ctx)
+    task = speaker._task
+    assert task is not None and not task.done()
+
+    await speaker.stop()
+    await asyncio.sleep(0)
+
+    assert not task.cancelled()
+    assert speaker.was_stopped(task) is True
+    assert events(bus, "reflection_voice")[-1].data["interrupted"] is True
+
+
+async def test_a_reflection_that_finished_is_not_interrupted(
+    clock: FakeClock, bus: EventBus
+) -> None:
+    from gaia.conversation.speech import Speaker
+
+    class Voice:
+        audio_format = "wav"
+
+        async def synth(self, text: str) -> bytes:
+            return b"RIFF"
+
+        async def aclose(self) -> None: ...
+
+    class Player:
+        async def play(self, audio: bytes, fmt: str) -> None:
+            return None
+
+        async def stop(self) -> None: ...
+
+    speaker = Speaker(Voice(), Player())
+    ctx = make_ctx(clock, bus, speaker, reflection_voice=True)
+    await Reflection().run(ctx)
+    task = speaker._task
+    assert task is not None
+    await task
+    await asyncio.sleep(0)
+
+    assert speaker.was_stopped(task) is False
+    assert events(bus, "reflection_voice")[-1].data["interrupted"] is False

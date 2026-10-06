@@ -339,11 +339,13 @@ class VoiceLoop:
         if self._handling or self._state not in {IDLE, LISTENING}:
             logger.info("ignoring an utterance while %s", self._state)
             self._drop_spec()
+            self._dropped("busy", utterance)
             return
         if self._reopen_at is not None and self._clock() < self._reopen_at:
             logger.info("ignoring an utterance within the mic-reopen delay")
             segmenter.reset()
             self._drop_spec()
+            self._dropped("reopen_delay", utterance)
             return
         await self._on_utterance(utterance)
 
@@ -474,7 +476,9 @@ class VoiceLoop:
             self._barge_run_s = 0.0
         if not self.barge_in_enabled:
             return
-        segmenter.feed(frame)  # a segment finishing here is her own voice: dropped
+        heard = segmenter.feed(frame)  # a segment finishing here is her own voice: dropped
+        if heard is not None:
+            self._dropped("busy", heard)
         if not self._talked_over(segmenter, speaker.started_at):
             return
         logger.info("reflection interrupted after %.1fs of speech", self._barge_run_s)
@@ -509,6 +513,12 @@ class VoiceLoop:
             reason = self._rejection(text, heard.confidence)
             if reason is not None:
                 logger.info("dropped: %s (%.1fs of audio)", reason, duration_s(utterance))
+                self._dropped(
+                    self._rejection_code(text, heard.confidence),
+                    utterance,
+                    words=len(text.split()) if text else None,
+                    confidence=heard.confidence,
+                )
                 self._set_state(LISTENING)
                 return
             session = await self._ensure_session()
@@ -569,6 +579,8 @@ class VoiceLoop:
                 logger.exception("The streamed turn failed")
         finally:
             queue.put_nowait(None)
+            if self._turn_task is asyncio.current_task():
+                self._turn_task = None
             self._handling = False
             timing.deactivate(token)
             self._latency_when_quiet(timer, speaking)
@@ -584,7 +596,13 @@ class VoiceLoop:
             self._set_state(LISTENING)
 
     def _turn_ended(self, task: asyncio.Task[None]) -> None:
-        """Release the loop even if the turn was cancelled before it ever ran."""
+        """Release the loop even if the turn was cancelled before it ever ran.
+
+        A turn that ran released ``_handling`` and ``_turn_task`` in its own
+        ``finally``; by the time this callback fires a new turn may already own
+        the loop, so only a task that is still ``_turn_task`` — one cancelled
+        before its first step — releases anything here.
+        """
         if self._turn_task is task:
             self._turn_task = None
             self._handling = False
@@ -626,6 +644,32 @@ class VoiceLoop:
         if confidence is not None and confidence < self.settings.stt_min_confidence:
             return f"confidence {confidence:.2f}"
         return None
+
+    def _rejection_code(self, text: str, confidence: float | None) -> str:
+        """The ``segment_dropped`` reason for a transcript :meth:`_rejection` refused."""
+        if not text:
+            return "empty"
+        if len(text.split()) < self.settings.stt_min_words:
+            return "too_short"
+        if confidence is not None and confidence < self.settings.stt_min_confidence:
+            return "low_confidence"
+        return "empty"  # pragma: no cover - only called after a rejection
+
+    def _dropped(
+        self,
+        reason: str,
+        utterance: bytes,
+        *,
+        words: int | None = None,
+        confidence: float | None = None,
+    ) -> None:
+        """Announce a segment that never became a turn — never with its text."""
+        data: dict[str, Any] = {"reason": reason, "duration_s": round(duration_s(utterance), 2)}
+        if words is not None:
+            data["words"] = words
+        if confidence is not None:
+            data["confidence"] = round(float(confidence), 3)
+        self._publish("segment_dropped", **data)
 
     async def _speak(self, text: str) -> None:
         """Synthesise the whole reply and start playing it, without blocking the ears.

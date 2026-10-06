@@ -125,9 +125,10 @@ async def test_the_request_is_shaped_for_openrouter(deps: Deps, settings: Settin
     assert {tool["function"]["name"] for tool in payload["tools"]} == {
         "set_scene",
         "set_sphere",
-        "knowledge_search",
+        "remember",
         "self_state",
         "list_scenes",
+        "display",
     }
 
 
@@ -339,7 +340,7 @@ async def test_a_tool_call_is_announced_before_it_runs(deps: Deps, settings: Set
 
     thinking = [event for event in deps.bus.history() if event.type == "thinking"]
     assert [event.data["tool"] for event in thinking] == ["set_scene"]
-    assert thinking[0].data["detail"] == "changing the room to fire"
+    assert thinking[0].data["detail"] == "letting the room become fire"
 
 
 async def test_every_tool_has_something_readable_to_say(deps: Deps, settings: Settings) -> None:
@@ -355,9 +356,9 @@ async def test_every_tool_has_something_readable_to_say(deps: Deps, settings: Se
 
     details = [e.data["detail"] for e in deps.bus.history() if e.type == "thinking"]
     assert details == [
-        "feeling for my own pulse",
-        "looking over the rooms I know",
-        "shifting the light",
+        "feeling my own pulse",
+        "feeling through the rooms I can become",
+        "shifting my light",
     ]
 
 
@@ -383,14 +384,14 @@ async def test_searching_her_memory_becomes_a_thought(settings: Settings, deps: 
     await brain.respond("do you remember Phil Lane")
 
     thinking = [e for e in remembering.bus.history() if e.type == "thinking"]
-    assert thinking[0].data["detail"] == "searching memory for 'Phil Lane Cork'"
+    assert thinking[0].data["detail"] == "remembering Phil Lane Cork"
 
+    # The memory rose with the utterance already; the same one is not shown twice.
     thought = [e for e in remembering.bus.history() if e.type == "thought"]
     assert len(thought) == 1
     assert thought[0].data["source"] == "conversation"
-    assert thought[0].data["text"] == (
-        "I searched my memory for 'Phil Lane Cork' and found 1 fragment: Phil Lane…"
-    )
+    assert thought[0].data["kind"] == "recall"
+    assert thought[0].data["text"] == "Phil Lane comes back to me — We spoke of the cork."
 
 
 async def test_an_empty_search_is_still_a_thought(deps: Deps, settings: Settings) -> None:
@@ -400,7 +401,8 @@ async def test_an_empty_search_is_still_a_thought(deps: Deps, settings: Settings
     await brain.respond("what do you know of the sea")
 
     thought = [e for e in deps.bus.history() if e.type == "thought"]
-    assert thought[0].data["text"] == "I searched my memory for 'the sea' and found nothing."
+    assert thought[0].data["text"] == "Nothing of that is present to me right now."
+    assert thought[0].data["kind"] == "recall"
 
 
 async def test_the_other_tools_leave_the_thoughts_stream_alone(
