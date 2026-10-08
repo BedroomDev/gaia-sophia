@@ -21,6 +21,7 @@ from gaia.conversation.audio import (
     MIN_SPEECH_RATIO,
     SAMPLE_RATE,
     EnergyVAD,
+    NoiseGateVAD,
     Player,
     Segmenter,
     build_vad,
@@ -28,6 +29,7 @@ from gaia.conversation.audio import (
     format_devices,
     frames_of,
     list_devices,
+    peak,
     resolve_device,
     rms,
     wav_bytes,
@@ -84,6 +86,50 @@ def test_build_vad_falls_back_to_energy_when_asked() -> None:
 def test_build_vad_auto_returns_something_that_hears() -> None:
     """Whichever detector is available, a loud tone has to register as speech."""
     assert build_vad("auto").is_speech(tone()[0])
+
+
+class HearsVoiceEverywhere:
+    """WebRTC in a café: the chatter at the other tables is voice, too."""
+
+    def is_speech(self, frame: bytes) -> bool:
+        return rms(frame) > 0
+
+
+def test_the_noise_gate_only_passes_voice_above_the_room() -> None:
+    gate = NoiseGateVAD(HearsVoiceEverywhere(), margin_db=9.0)
+    chatter = tone(1, amplitude=1500)[0]
+
+    assert not any(gate.is_speech(chatter) for _ in range(50))
+    assert gate.is_speech(tone(1, amplitude=12000)[0])
+    assert not gate.is_speech(silence()[0])
+
+
+def test_a_cafe_no_longer_keeps_an_utterance_open() -> None:
+    """Chatter, a sentence at the microphone, chatter: the sentence still ends."""
+    frames = [*tone(30, amplitude=1500), *tone(30, amplitude=12000), *tone(60, amplitude=1500)]
+    open_ended = Segmenter(HearsVoiceEverywhere(), min_silence_s=0.3, min_speech_s=0.3)
+    gated = Segmenter(
+        NoiseGateVAD(HearsVoiceEverywhere(), margin_db=9.0), min_silence_s=0.3, min_speech_s=0.3
+    )
+
+    assert [u for u in map(open_ended.feed, frames) if u] == []
+    assert open_ended.speaking
+    utterances = [u for u in map(gated.feed, frames) if u]
+    assert len(utterances) == 1
+    assert not gated.speaking
+
+
+def test_build_vad_wraps_in_a_noise_gate_only_when_asked() -> None:
+    assert isinstance(build_vad("energy"), EnergyVAD)
+    gated = build_vad("energy", noise_gate_db=9.0)
+    assert isinstance(gated, NoiseGateVAD)
+    assert isinstance(gated.vad, EnergyVAD)
+
+
+def test_peak_is_the_loudest_sample() -> None:
+    assert peak(silence()[0]) == 0
+    assert 7900 < peak(tone(1, amplitude=8000)[0]) <= 8000
+    assert peak(b"") == 0
 
 
 def test_naming_a_missing_vad_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:

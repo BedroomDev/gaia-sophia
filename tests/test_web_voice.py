@@ -284,6 +284,15 @@ async def test_a_full_mic_queue_counts_what_it_dropped() -> None:
     assert mic.dropped == 2
 
 
+async def test_the_mic_counts_frames_and_their_peak() -> None:
+    mic = WebSocketMic(queue_size=1)
+    mic.start()
+    mic.push(b"".join(tone(3, amplitude=5000)))
+    assert mic.received == 3
+    assert mic.dropped == 2
+    assert 4900 < mic.peak <= 5000
+
+
 async def test_stopping_the_mic_ends_its_frames() -> None:
     mic = WebSocketMic()
     mic.start()
@@ -450,9 +459,11 @@ def test_web_settings_take_the_browser_rules(settings: Settings) -> None:
             "web_barge_in_enabled": False,
             "web_barge_in_grace_s": 0.25,
             "web_barge_in_min_speech_s": 0.4,
+            "web_vad_noise_gate_db": 7.5,
         }
     )
     web = web_settings(source)
+    assert web.vad_noise_gate_db == 7.5
 
     assert web.tts == "none"
     assert web.barge_in_enabled is False
@@ -576,6 +587,50 @@ async def test_a_whole_conversation_through_the_socket(settings: Settings, bus: 
     assert outbox.closed is True
     assert session.status()["phase"] == "closed"
     await manager.close(session)
+
+
+async def test_a_visitor_in_a_cafe_still_gets_a_turn(
+    settings: Settings, bus: EventBus, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Chatter all around trips the VAD in every frame; the noise gate still ends the turn.
+
+    The energy VAD stands in for WebRTC in a café: background loud enough
+    from the first frame is voice to it, so without the gate the segment
+    would stay open until ``max_utterance_s``.  Frames arrive paced, as from
+    a browser, and the chatter goes on after the sentence.
+    """
+    manager = manager_for(settings, bus)
+    outbox = Outbox()
+    session = await open_session(manager, outbox)
+    chatter = tone(1, amplitude=2000)[0]
+
+    for frame in [*[chatter] * 20, *tone(20, amplitude=16000), *[chatter] * 30]:
+        session.feed_audio(frame)
+        await asyncio.sleep(0.001)
+    await wait_for_event(bus, "user_utterance")
+    with caplog.at_level("INFO", logger="gaia.conversation.web"):
+        await manager.close(session, "stopped")
+
+    assert "thinking" in outbox.states()
+    assert "70 frames heard (2.1s), 0 dropped, peak 16000" in caplog.text
+
+
+async def test_without_the_gate_a_cafe_keeps_the_utterance_open(
+    settings: Settings, bus: EventBus
+) -> None:
+    manager = manager_for(settings.model_copy(update={"web_vad_noise_gate_db": 0.0}), bus)
+    outbox = Outbox()
+    session = await open_session(manager, outbox)
+    chatter = tone(1, amplitude=2000)[0]
+
+    for frame in [*[chatter] * 20, *tone(20, amplitude=16000), *[chatter] * 30]:
+        session.feed_audio(frame)
+        await asyncio.sleep(0.001)
+    await asyncio.sleep(0.1)
+
+    assert session.state == "listening"
+    assert "thinking" not in outbox.states()
+    await manager.close(session, "stopped")
 
 
 async def test_a_spoken_reply_reaches_the_browser(settings: Settings, bus: EventBus) -> None:

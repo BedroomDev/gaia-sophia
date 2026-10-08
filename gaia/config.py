@@ -104,6 +104,8 @@ class Settings(BaseSettings):
     speaker_device: str = ""
     vad: str = "auto"  # auto|webrtc|energy
     vad_aggressiveness: int = 3  # webrtcvad 0 (permissive) .. 3 (strict)
+    #: Voice must be this many dB above the room's noise floor to count; 0 = off.
+    vad_noise_gate_db: float = 0.0
     min_silence_s: float = 0.8
     min_speech_s: float = 0.5
     max_utterance_s: float = 30
@@ -130,6 +132,9 @@ class Settings(BaseSettings):
     web_barge_in_enabled: bool = True
     web_barge_in_grace_s: float = 0.6
     web_barge_in_min_speech_s: float = 0.5
+    #: The noise gate for browser conversations: in a café the background is
+    #: other people talking, which WebRTC's VAD rightly hears as voice.
+    web_vad_noise_gate_db: float = 9.0
     #: After the last chunk has been sent, how long the browser is assumed to still be playing.
     web_playback_tail_s: float = 0.3
 

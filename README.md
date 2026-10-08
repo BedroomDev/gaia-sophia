@@ -315,6 +315,7 @@ visitor's browser. The dome's own settings (`GAIA_TTS`, `GAIA_BARGE_IN_*`,
 | `GAIA_WEB_BARGE_IN_ENABLED` | `true` | Whether speaking over her cuts her off |
 | `GAIA_WEB_BARGE_IN_GRACE_S` | `0.6` | Opening seconds of a reply without interruption |
 | `GAIA_WEB_BARGE_IN_MIN_SPEECH_S` | `0.5` | Unbroken voice needed to count as interruption |
+| `GAIA_WEB_VAD_NOISE_GATE_DB` | `9` | Voice must be this many dB above the room's noise floor; background chatter (a café) otherwise keeps an utterance open until `GAIA_MAX_UTTERANCE_S`. `0` = off |
 | `GAIA_WEB_PLAYBACK_TAIL_S` | `0.3` | Quiet window after her reply before the mic is trusted again |
 
 Protocol: the WebSocket `/talk/ws` carries binary PCM16, 16 kHz mono, in both

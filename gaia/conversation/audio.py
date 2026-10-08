@@ -188,6 +188,13 @@ def rms(frame: bytes) -> float:
     return math.sqrt(total / len(samples))
 
 
+def peak(frame: bytes) -> int:
+    """The loudest sample of one frame, 0..32768."""
+    samples = array.array("h")
+    samples.frombytes(frame[: len(frame) - len(frame) % SAMPLE_WIDTH])
+    return max((abs(sample) for sample in samples), default=0)
+
+
 def frames_of(pcm: bytes, frame_bytes: int = FRAME_BYTES) -> list[bytes]:
     """Cut ``pcm`` into whole frames, dropping any ragged tail."""
     count = len(pcm) // frame_bytes
@@ -277,12 +284,60 @@ class WebrtcVAD:
             return False
 
 
-def build_vad(kind: str = "auto", aggressiveness: int = VAD_AGGRESSIVENESS) -> VAD:
+class NoiseGateVAD:
+    """Another VAD, but only for voice clearly louder than the room around it.
+
+    In a café the background *is* speech — other people talking — so WebRTC
+    rightly hears voice in every frame, the segment never finds its closing
+    silence and the visitor waits for the ``max_utterance_s`` cap.  The gate
+    keeps a noise floor that follows every frame (down quickly, up slowly,
+    in the log domain, so a voice right at the microphone barely lifts it)
+    and passes a frame on only when it is ``margin_db`` above that floor.
+    """
+
+    def __init__(
+        self,
+        vad: VAD,
+        margin_db: float,
+        rise: float = 0.01,
+        fall: float = 0.05,
+    ) -> None:
+        self.vad = vad
+        self.ratio = 10 ** (margin_db / 20)
+        self.rise = rise
+        self.fall = fall
+        self.floor: float | None = None
+
+    def is_speech(self, frame: bytes) -> bool:
+        """``True`` when the inner VAD hears voice that stands out from the room."""
+        level = max(rms(frame), 1.0)
+        if self.floor is None:
+            self.floor = level
+        loud = level > self.floor * self.ratio
+        alpha = self.fall if level < self.floor else self.rise
+        self.floor *= (level / self.floor) ** alpha
+        # Ask the inner VAD every frame, so a stateful one keeps its own history.
+        return self.vad.is_speech(frame) and loud
+
+
+def build_vad(
+    kind: str = "auto",
+    aggressiveness: int = VAD_AGGRESSIVENESS,
+    noise_gate_db: float = 0.0,
+) -> VAD:
     """Return the VAD named by ``kind``: ``auto`` prefers WebRTC, then energy.
 
     ``aggressiveness`` is WebRTC's own 0..3 knob and is ignored by
-    :class:`EnergyVAD`, which follows the room instead.
+    :class:`EnergyVAD`, which follows the room instead.  A positive
+    ``noise_gate_db`` wraps the result in a :class:`NoiseGateVAD`.
     """
+    vad = _build_vad(kind, aggressiveness)
+    if noise_gate_db > 0:
+        return NoiseGateVAD(vad, noise_gate_db)
+    return vad
+
+
+def _build_vad(kind: str, aggressiveness: int) -> VAD:
     kind = (kind or "auto").strip().lower()
     if kind == "energy":
         return EnergyVAD()
@@ -767,6 +822,7 @@ __all__ = [
     "AudioSource",
     "EnergyVAD",
     "MicStream",
+    "NoiseGateVAD",
     "Player",
     "Segmenter",
     "VAD",
@@ -776,6 +832,7 @@ __all__ = [
     "format_devices",
     "frames_of",
     "list_devices",
+    "peak",
     "resolve_device",
     "rms",
     "wav_bytes",

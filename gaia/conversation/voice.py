@@ -241,7 +241,11 @@ class VoiceLoop:
         if self._mic is None:
             self._mic = MicStream(resolve_device(self.settings.mic_device, "input"))
         self._segmenter = Segmenter(
-            build_vad(self.settings.vad, self.settings.vad_aggressiveness),
+            build_vad(
+                self.settings.vad,
+                self.settings.vad_aggressiveness,
+                self.settings.vad_noise_gate_db,
+            ),
             min_silence_s=self.settings.min_silence_s,
             max_utterance_s=self.settings.max_utterance_s,
             min_speech_s=self.settings.min_speech_s,

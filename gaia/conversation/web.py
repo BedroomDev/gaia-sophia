@@ -49,7 +49,15 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from gaia.config import Settings
-from gaia.conversation.audio import CHANNELS, FRAME_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, frames_of
+from gaia.conversation.audio import (
+    CHANNELS,
+    FRAME_BYTES,
+    FRAME_MS,
+    SAMPLE_RATE,
+    SAMPLE_WIDTH,
+    frames_of,
+    peak,
+)
 from gaia.conversation.brain import Brain
 from gaia.conversation.speech import Speaker
 from gaia.conversation.stt import STT, build_stt
@@ -93,6 +101,8 @@ class WebSocketMic:
         self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=queue_size)
         self._carry = b""
         self.dropped = 0
+        self.received = 0  # whole frames that arrived (queued or dropped)
+        self.peak = 0  # loudest sample seen, 0..32768: tells silence from sound in the log
         self._running = False
 
     def start(self) -> None:
@@ -114,8 +124,10 @@ class WebSocketMic:
         pcm = self._carry + data
         frames = frames_of(pcm, FRAME_BYTES)
         self._carry = pcm[len(frames) * FRAME_BYTES :]
+        self.received += len(frames)
         queued = 0
         for frame in frames:
+            self.peak = max(self.peak, peak(frame))
             try:
                 self.queue.put_nowait(frame)
             except asyncio.QueueFull:
@@ -368,13 +380,14 @@ def resolve_web_tts(settings: Settings) -> str:
 
 
 def web_settings(settings: Settings) -> Settings:
-    """The settings of a browser conversation: its own voice and barge-in rules."""
+    """The settings of a browser conversation: its own voice, barge-in rules and noise gate."""
     return settings.model_copy(
         update={
             "tts": resolve_web_tts(settings),
             "barge_in_enabled": settings.web_barge_in_enabled,
             "barge_in_grace_s": settings.web_barge_in_grace_s,
             "barge_in_min_speech_s": settings.web_barge_in_min_speech_s,
+            "vad_noise_gate_db": settings.web_vad_noise_gate_db,
         }
     )
 
@@ -505,7 +518,16 @@ class WebVoiceSession:
                     await task
         self._tasks.clear()
         self.phase = "closed"
-        logger.info("browser conversation %s ended (%s)", self.session_id, reason)
+        mic = self.mic
+        logger.info(
+            "browser conversation %s ended (%s): %d frames heard (%.1fs), %d dropped, peak %d",
+            self.session_id,
+            reason,
+            mic.received,
+            mic.received * FRAME_MS / 1000,
+            mic.dropped,
+            mic.peak,
+        )
 
     def _relay_state(self, state: str) -> None:
         """Tell the browser about a new state, without blocking the loop."""
