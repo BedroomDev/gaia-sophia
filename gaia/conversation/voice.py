@@ -800,8 +800,9 @@ class VoiceLoop:
         """Close the conversation, write it down, and forget the thread of it.
 
         The brain outlives a single visitor here, unlike in the text REPL, so
-        its short-term history is cleared: whoever walks up next starts a
-        conversation of their own. The long memory is the transcript.
+        it forgets this conversation — its short-term history, what it read and
+        what it is still reading: whoever walks up next starts a conversation
+        of their own. The long memory is the transcript.
         """
         session, self._session = self._session, None
         if session is None:
@@ -810,9 +811,13 @@ class VoiceLoop:
             await session.end()
         except Exception:
             logger.exception("Could not write the conversation down")
-        history = getattr(self.brain, "history", None)
-        if isinstance(history, list):
-            history.clear()
+        end = getattr(self.brain, "end_conversation", None)
+        if callable(end):
+            await end()
+        else:
+            history = getattr(self.brain, "history", None)
+            if isinstance(history, list):
+                history.clear()
 
     async def _sweep_forever(self) -> None:
         """Ask once a second whether the room has gone quiet for good."""

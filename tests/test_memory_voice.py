@@ -30,6 +30,7 @@ from gaia.conversation.memory import (
     GESTURE_BRIDGES,
     MEMORY_BRIDGES,
     NOTHING_PRESENT,
+    READING_BRIDGES,
     best_passage,
     memory_block,
     memory_label,
@@ -215,6 +216,7 @@ def test_nothing_she_is_given_speaks_of_searching() -> None:
         *descriptions,
         *MEMORY_BRIDGES,
         *GESTURE_BRIDGES,
+        *READING_BRIDGES,
         *THINKING_PHRASES.values(),
     ]
     for line in texts:
@@ -301,6 +303,12 @@ def test_pick_bridge_never_repeats_within_the_last_four() -> None:
     for i, line in enumerate(picked):
         assert line in MEMORY_BRIDGES
         assert line not in picked[max(0, i - 4) : i]
+
+
+def test_pick_bridge_reads_from_the_reading_pool() -> None:
+    recent: deque[str] = deque(maxlen=8)
+    for name in ("read_about", "read_later"):
+        assert pick_bridge(name, recent) in READING_BRIDGES
 
 
 def test_pick_bridge_uses_gesture_lines_for_the_room_tools() -> None:

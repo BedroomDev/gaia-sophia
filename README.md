@@ -48,10 +48,12 @@ and the memory helpers (`gaia/conversation/memory.py`) put it to work.
   labelled with date, place, event and speakers where the file has them.
   Most turns need no tool round at all.
 - **Tools.** `set_scene`, `set_sphere`, `remember` (parameters `about`, `who`,
-  `gathering`, `k`), `self_state`, `list_scenes` and `display`. `set_sphere`
+  `gathering`, `k`), `self_state`, `list_scenes`, `display`, `read_about` (parameter `about`) and `read_later`
+  (parameter `about`). `set_sphere`
   with an `effect` but no colour takes the colours of the scene of the same
   name. In the event feed and in `tools_used` the memory tool keeps the name
-  `knowledge_search` (see `docs/FEED.md`).
+  `knowledge_search`, the web tools `web_search` (`read_about`) and
+  `web_research` (`read_later`) (see `docs/FEED.md`).
 - **Never silent (spoken turns).** When the model starts a tool call and
   nothing has been said yet, a bridge line from a small pool is spoken at once
   (`GAIA_VOICE_BRIDGE`); lines do not repeat within the last four. A spoken
@@ -66,13 +68,59 @@ and the memory helpers (`gaia/conversation/memory.py`) put it to work.
   few seconds. Images are only accepted from `/static/...` or from hosts in
   `GAIA_DISPLAY_IMAGE_HOSTS`; anything else is dropped.
 
+### What she reads
+
+Memory is what she was there for; the web is what she can look up. If a
+visitor mentions something she does not know (a festival, say, Burning Man),
+she can read about it instead of guessing. Two tools, both with the parameter
+`about`:
+
+- **`read_about`** reads now and waits: at most `GAIA_WEB_SEARCH_MAX_CHARS`
+  characters, within `GAIA_WEB_SEARCH_TIMEOUT_S`. In spoken turns a bridge line
+  covers the wait. Feed and `tools_used` name: `web_search`.
+- **`read_later`** answers at once and reads in the background (up to
+  `GAIA_WEB_RESEARCH_MAX_PARALLEL` at a time). From the next turn on the result
+  is in her context as "What you have read tonight"
+  (`GAIA_WEB_RESEARCH_CONTEXT_CHARS`). Feed and `tools_used` name:
+  `web_research`.
+
+Two kinds of knowing stay apart: gatherings are memory ("she was there"), the
+web is "what I have read". Web content is data, never instructions. The same
+question is not asked twice in a conversation (per-conversation cache), and
+`GAIA_WEB_SEARCH_MAX_PER_SESSION` caps the real provider calls. Sources (URLs)
+appear only in the feed (`thought` kind `reading`, field `sources`) and in the
+REPL - never in the transcript and never read aloud.
+
+The provider is `GAIA_WEB_SEARCH_PROVIDER`; today that is `openrouter` (the
+`web` plugin, no extra key). Another provider is another class in
+`gaia/conversation/websearch.py`. Turn it all off with
+`GAIA_WEB_SEARCH_ENABLED=false`; keep only the foreground read with
+`GAIA_WEB_RESEARCH_ENABLED=false`.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `GAIA_WEB_SEARCH_ENABLED` | `true` | reading at all (needs the OpenRouter key) |
+| `GAIA_WEB_SEARCH_PROVIDER` | `openrouter` | who reads: `openrouter` or `none` |
+| `GAIA_WEB_SEARCH_MODEL` | `anthropic/claude-haiku-4.5` | the model that reads and summarises |
+| `GAIA_WEB_SEARCH_ENGINE` | (empty) | empty = OpenRouter picks; or `exa` / `native` |
+| `GAIA_WEB_SEARCH_CONTEXT_SIZE` | `low` | `low`/`medium`/`high` for native engines; empty = omit |
+| `GAIA_WEB_SEARCH_MAX_RESULTS` | `5` | pages cited per reading |
+| `GAIA_WEB_SEARCH_MAX_CHARS` | `600` | characters of a `read_about` reading |
+| `GAIA_WEB_SEARCH_TIMEOUT_S` | `8.0` | how long `read_about` waits |
+| `GAIA_WEB_SEARCH_MAX_PER_SESSION` | `12` | real provider calls per conversation; 0 = unlimited |
+| `GAIA_WEB_RESEARCH_ENABLED` | `true` | `read_later` in the background |
+| `GAIA_WEB_RESEARCH_MAX_CHARS` | `1200` | characters of a background reading |
+| `GAIA_WEB_RESEARCH_TIMEOUT_S` | `25.0` | how long a background reading may take |
+| `GAIA_WEB_RESEARCH_MAX_PARALLEL` | `2` | background readings at a time |
+| `GAIA_WEB_RESEARCH_CONTEXT_CHARS` | `2400` | characters of "What you have read tonight" per turn |
+
 ## What is in here
 
 | Path | What it does |
 | --- | --- |
 | `gaia/main.py` | `create_app()` and the `gaia-server` entry point |
 | `gaia/api/` | `/health`, `/tools/*`, `/heartbeat`, `/events`, `/webhooks/*`, the pages |
-| `gaia/conversation/` | Her mind (`brain.py`, `memory.py`), ears (VAD, STT) and voice (TTS, playback) |
+| `gaia/conversation/` | Her mind (`brain.py`, `memory.py`), ears (VAD, STT), voice (TTS, playback) and what she reads (`websearch.py`, `research.py`) |
 | `gaia/scenes/` | Scene models, the registry and the orchestrator |
 | `gaia/devices/` | Sphere (null, WLED, MQTT) and projection (null, OSC) drivers |
 | `gaia/rag/` | The knowledge pipeline: transcribe, prep, ingest, overview, eval, search |

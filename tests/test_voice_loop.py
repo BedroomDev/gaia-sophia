@@ -555,6 +555,28 @@ async def test_the_next_visitor_starts_a_conversation_of_their_own(
     assert brain.history == []  # type: ignore[attr-defined]
 
 
+class ForgetfulBrain(FakeBrain):
+    """A brain that knows how to end a conversation by itself."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ended = False
+
+    async def end_conversation(self) -> None:
+        self.ended = True
+
+
+async def test_the_brain_ends_the_conversation_itself_when_it_can(
+    settings: Settings, bus: EventBus
+) -> None:
+    """What was read and is still being read goes with the visitor, too."""
+    brain = ForgetfulBrain()
+    loop, mic = loop_for(settings, bus, ONE_UTTERANCE, brain=brain)
+    await run_through(loop, mic)
+
+    assert brain.ended is True
+
+
 async def test_the_conversation_is_announced_on_the_bus(settings: Settings, bus: EventBus) -> None:
     loop, mic = loop_for(settings, bus, ONE_UTTERANCE)
     await run_through(loop, mic)

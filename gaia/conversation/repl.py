@@ -178,6 +178,8 @@ async def _loop(session: TalkSession) -> None:
         print(f"{GAIA_PROMPT}{reply.text}")
         if reply.tools_used:
             print(_dim(f"[tools: {', '.join(reply.tools_used)}]"))
+        if reply.sources:
+            print(_dim("[read: " + ", ".join(reply.sources) + "]"))
 
 
 def _dim(text: str) -> str:

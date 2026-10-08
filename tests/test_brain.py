@@ -130,6 +130,8 @@ async def test_the_request_is_shaped_for_openrouter(deps: Deps, settings: Settin
         "self_state",
         "list_scenes",
         "display",
+        "read_about",
+        "read_later",
     }
 
 

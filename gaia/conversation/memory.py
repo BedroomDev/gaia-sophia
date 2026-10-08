@@ -3,7 +3,8 @@
 Pure helpers, no I/O. The brain hands search results in and gets back what
 she carries into a turn (:func:`memory_block`), the line the Thoughts stream
 shows (:func:`memory_thought`) and the few words that keep her from falling
-silent while a tool runs (:func:`pick_bridge`).
+silent while a tool runs (:func:`pick_bridge`), whether she reaches into memory,
+changes the room or reads beyond herself.
 
 Results are the dicts :func:`gaia.services.knowledge_search` returns (``text``,
 ``title``, ``source`` plus ``date``, ``event``, ``location``, ``speakers`` …);
@@ -41,6 +42,17 @@ GESTURE_BRIDGES: tuple[str, ...] = (
 
 #: Tools that change the room rather than reach into memory.
 GESTURE_TOOLS = frozenset({"set_scene", "set_sphere", "display"})
+
+#: What she says while she reads beyond her own memory.
+READING_BRIDGES: tuple[str, ...] = (
+    "Mm - let me look out into the wider world a moment.",
+    "Give me a breath - there is more to this than I carry.",
+    "Stay with me - I am reaching beyond my own memory.",
+    "Mm - let me take that in from further away.",
+)
+
+#: Tools that read the wider world rather than her own memory.
+READING_TOOLS = frozenset({"read_about", "read_later", "web_search", "web_research"})
 
 #: A bridge line is not repeated within this many of the last ones.
 BRIDGE_WINDOW = 4
@@ -248,7 +260,13 @@ def pick_bridge(tool_name: str, recent: deque[str], rng: random.Random | None = 
     The chosen line is appended to ``recent``. When every line of the pool was
     said lately, the one said longest ago comes back first.
     """
-    pool = GESTURE_BRIDGES if tool_name in GESTURE_TOOLS else MEMORY_BRIDGES
+    pool = (
+        GESTURE_BRIDGES
+        if tool_name in GESTURE_TOOLS
+        else READING_BRIDGES
+        if tool_name in READING_TOOLS
+        else MEMORY_BRIDGES
+    )
     last = list(recent)[-BRIDGE_WINDOW:]
     fresh = [line for line in pool if line not in last]
     if fresh:

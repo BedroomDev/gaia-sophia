@@ -148,6 +148,28 @@ class Settings(BaseSettings):
     current_md_chars: int = 2400
     display_image_hosts: str = ""
 
+    # web (what she reads beyond her own memory: gaia.conversation.websearch)
+    #: Off = she only knows what she remembers; needs the OpenRouter key to take effect.
+    web_search_enabled: bool = True
+    web_search_provider: str = "openrouter"  # openrouter|none
+    web_search_model: str = "anthropic/claude-haiku-4.5"
+    #: Empty = OpenRouter picks (the model's own search if it has one, else Exa); or exa|native.
+    web_search_engine: str = ""
+    web_search_context_size: str = "low"  # low|medium|high for native engines; empty = omit
+    web_search_max_results: int = 5
+    #: Characters of what she reads in one turn (spoken: short).
+    web_search_max_chars: int = 600
+    web_search_timeout_s: float = 8.0
+    #: Real provider calls per conversation (reading now and reading later); 0 = unlimited.
+    web_search_max_per_session: int = 12
+    #: Reading in the background while she answers, carried into the next turns.
+    web_research_enabled: bool = True
+    web_research_max_chars: int = 1200
+    web_research_timeout_s: float = 25.0
+    web_research_max_parallel: int = 2
+    #: Characters of "what you have read tonight" added to each turn.
+    web_research_context_chars: int = 2400
+
     # search
     search_hybrid: bool = True
     search_min_similarity: float = 0.15
