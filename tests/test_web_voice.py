@@ -244,6 +244,17 @@ async def wait_for_event(bus: EventBus, kind: str, timeout: float = 5.0) -> None
     raise AssertionError(f"no {kind} event within {timeout}s")
 
 
+async def wait_until_heard(session: WebVoiceSession, timeout: float = 5.0) -> None:
+    """Until the loop has taken every queued microphone frame off the queue."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not session.mic.queue.empty():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError(f"{session.mic.queue.qsize()} frames still queued")
+        await asyncio.sleep(0.01)
+    # The last frame is off the queue; let the loop finish handling it.
+    await asyncio.sleep(0.05)
+
+
 async def wait_for_state(session: WebVoiceSession, state: str, timeout: float = 5.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
@@ -596,23 +607,25 @@ async def test_a_visitor_in_a_cafe_still_gets_a_turn(
 
     The energy VAD stands in for WebRTC in a café: background loud enough
     from the first frame is voice to it, so without the gate the segment
-    would stay open until ``max_utterance_s``.  Frames arrive paced, as from
-    a browser, and the chatter goes on after the sentence.
+    would stay open until ``max_utterance_s``.  The chatter goes on after the
+    sentence for longer than the closing silence needs; every frame fits the
+    mic queue, so none is dropped however the loop is scheduled.
     """
     manager = manager_for(settings, bus)
     outbox = Outbox()
     session = await open_session(manager, outbox)
     chatter = tone(1, amplitude=2000)[0]
 
-    for frame in [*[chatter] * 20, *tone(20, amplitude=16000), *[chatter] * 30]:
+    frames = [*[chatter] * 20, *tone(20, amplitude=16000), *[chatter] * 60]
+    assert len(frames) < session.mic.queue.maxsize
+    for frame in frames:
         session.feed_audio(frame)
-        await asyncio.sleep(0.001)
     await wait_for_event(bus, "user_utterance")
     with caplog.at_level("INFO", logger="gaia.conversation.web"):
         await manager.close(session, "stopped")
 
     assert "thinking" in outbox.states()
-    assert "70 frames heard (2.1s), 0 dropped, peak 16000" in caplog.text
+    assert "100 frames heard (3.0s), 0 dropped, peak 16000" in caplog.text
 
 
 async def test_without_the_gate_a_cafe_keeps_the_utterance_open(
@@ -623,13 +636,19 @@ async def test_without_the_gate_a_cafe_keeps_the_utterance_open(
     session = await open_session(manager, outbox)
     chatter = tone(1, amplitude=2000)[0]
 
-    for frame in [*[chatter] * 20, *tone(20, amplitude=16000), *[chatter] * 30]:
+    frames = [*[chatter] * 20, *tone(20, amplitude=16000), *[chatter] * 60]
+    assert len(frames) < session.mic.queue.maxsize
+    for frame in frames:
         session.feed_audio(frame)
-        await asyncio.sleep(0.001)
-    await asyncio.sleep(0.1)
+    await wait_until_heard(session)
 
+    # Every frame went through the segmenter, the closing silence would have
+    # long passed, and still the utterance is open.
+    segmenter = session.loop._segmenter
+    assert segmenter is not None and segmenter.speaking
     assert session.state == "listening"
     assert "thinking" not in outbox.states()
+    assert not any(event.type == "user_utterance" for event in bus.history(500))
     await manager.close(session, "stopped")
 
 

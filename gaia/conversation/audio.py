@@ -27,6 +27,7 @@ import queue
 import shutil
 import tempfile
 import wave
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -192,7 +193,10 @@ def peak(frame: bytes) -> int:
     """The loudest sample of one frame, 0..32768."""
     samples = array.array("h")
     samples.frombytes(frame[: len(frame) - len(frame) % SAMPLE_WIDTH])
-    return max((abs(sample) for sample in samples), default=0)
+    if not samples:
+        return 0
+    # max/min run in C; abs() per sample in a generator would cost the event loop.
+    return max(max(samples), -min(samples))
 
 
 def frames_of(pcm: bytes, frame_bytes: int = FRAME_BYTES) -> list[bytes]:
@@ -290,32 +294,28 @@ class NoiseGateVAD:
     In a café the background *is* speech — other people talking — so WebRTC
     rightly hears voice in every frame, the segment never finds its closing
     silence and the visitor waits for the ``max_utterance_s`` cap.  The gate
-    keeps a noise floor that follows every frame (down quickly, up slowly,
-    in the log domain, so a voice right at the microphone barely lifts it)
-    and passes a frame on only when it is ``margin_db`` above that floor.
+    takes the quietest frame of the last ``window_s`` seconds as the room's
+    noise floor (minimum statistics): a visitor's pauses between words keep
+    it down at the room however long the sentence, while chatter without
+    pauses sets it at the chatter.  A frame passes on only when it is
+    ``margin_db`` above that floor.
     """
 
-    def __init__(
-        self,
-        vad: VAD,
-        margin_db: float,
-        rise: float = 0.01,
-        fall: float = 0.05,
-    ) -> None:
+    def __init__(self, vad: VAD, margin_db: float, window_s: float = 2.0) -> None:
         self.vad = vad
         self.ratio = 10 ** (margin_db / 20)
-        self.rise = rise
-        self.fall = fall
-        self.floor: float | None = None
+        self.levels: deque[float] = deque(maxlen=max(1, round(window_s * 1000 / FRAME_MS)))
+
+    @property
+    def floor(self) -> float | None:
+        """The room's level: the quietest frame in the window, ``None`` before any."""
+        return min(self.levels) if self.levels else None
 
     def is_speech(self, frame: bytes) -> bool:
         """``True`` when the inner VAD hears voice that stands out from the room."""
         level = max(rms(frame), 1.0)
-        if self.floor is None:
-            self.floor = level
-        loud = level > self.floor * self.ratio
-        alpha = self.fall if level < self.floor else self.rise
-        self.floor *= (level / self.floor) ** alpha
+        self.levels.append(level)
+        loud = level >= min(self.levels) * self.ratio
         # Ask the inner VAD every frame, so a stateful one keeps its own history.
         return self.vad.is_speech(frame) and loud
 

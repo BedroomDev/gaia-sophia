@@ -119,6 +119,39 @@ def test_a_cafe_no_longer_keeps_an_utterance_open() -> None:
     assert not gated.speaking
 
 
+def test_a_quiet_speaker_keeps_the_floor_at_the_room() -> None:
+    """Three seconds of voice 12 dB above the chatter, with pauses for breath.
+
+    The pauses every ~400 ms drop to the room's level; however long the
+    visitor talks, the floor stays there and her voice keeps passing.
+    """
+    gate = NoiseGateVAD(HearsVoiceEverywhere(), margin_db=9.0)
+    room = 1500
+    voice = int(room * 10 ** (12 / 20))
+    for frame in tone(67, amplitude=room):
+        gate.is_speech(frame)
+
+    voiced = passed = 0
+    for index, frame in enumerate(tone(100, amplitude=voice)):
+        if index % 13 >= 11:  # two frames of room every 13, about every 400 ms
+            gate.is_speech(tone(1, amplitude=room)[0])
+            continue
+        voiced += 1
+        passed += gate.is_speech(frame)
+
+    assert passed > 0.9 * voiced
+    assert gate.floor is not None and gate.floor < rms(tone(1, amplitude=room)[0]) * 1.1
+
+
+def test_voice_right_after_the_first_quiet_frames_counts_at_once() -> None:
+    gate = NoiseGateVAD(HearsVoiceEverywhere(), margin_db=9.0)
+    for frame in tone(5, amplitude=28):  # RMS around 20: the browser's quiet start
+        assert not gate.is_speech(frame)
+
+    loud = int(28 * 10 ** (20 / 20))
+    assert gate.is_speech(tone(1, amplitude=loud)[0])
+
+
 def test_build_vad_wraps_in_a_noise_gate_only_when_asked() -> None:
     assert isinstance(build_vad("energy"), EnergyVAD)
     gated = build_vad("energy", noise_gate_db=9.0)
@@ -130,6 +163,8 @@ def test_peak_is_the_loudest_sample() -> None:
     assert peak(silence()[0]) == 0
     assert 7900 < peak(tone(1, amplitude=8000)[0]) <= 8000
     assert peak(b"") == 0
+    assert peak(b"\x00\x80") == 32768
+    assert peak(b"\x10\x00\x7f") == 16
 
 
 def test_naming_a_missing_vad_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
