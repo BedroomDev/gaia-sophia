@@ -205,3 +205,7 @@ def test_the_calls_the_dashboard_makes_work_behind_the_login(tmp_path: Path) -> 
         for url, body in calls.items():
             response = test_client.post(url, content=json.dumps(body), headers=json_header)
             assert response.status_code == 401, url
+
+
+def test_the_dashboard_links_the_talk_page(client: TestClient) -> None:
+    assert 'href="/talk"' in client.get("/dashboard").text

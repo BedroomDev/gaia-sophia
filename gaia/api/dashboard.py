@@ -78,8 +78,11 @@ async def dashboard() -> FileResponse:
     return FileResponse(INDEX_FILE, media_type="text/html", headers=NO_CACHE)
 
 
-def _page(name: str) -> FileResponse:
-    """Serve ``static/<name>/index.html``; a missing file is a 500 like the dashboard."""
+def page_response(name: str) -> FileResponse:
+    """Serve ``static/<name>/index.html``, never cached; a missing file is a 500.
+
+    Public so other page routes (``/talk``) serve their page the same way.
+    """
     index = STATIC_DIR / name / "index.html"
     if not index.is_file():
         raise HTTPException(
@@ -92,13 +95,13 @@ def _page(name: str) -> FileResponse:
 @router.get("/sphere", include_in_schema=False)
 async def sphere_page() -> FileResponse:
     """Serve the full-screen sphere (kiosk view)."""
-    return _page("sphere")
+    return page_response("sphere")
 
 
 @router.get("/projection", include_in_schema=False)
 async def projection_page() -> FileResponse:
     """Serve the projection-mapping page."""
-    return _page("projection")
+    return page_response("projection")
 
 
 @router.get("/dashboard/config")

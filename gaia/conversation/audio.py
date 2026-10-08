@@ -205,6 +205,26 @@ class VAD(Protocol):
         """``True`` when this 30 ms frame contains voice."""
 
 
+@runtime_checkable
+class AudioSource(Protocol):
+    """Frames in: whatever hands the loop 30 ms of 16 kHz mono PCM16 at a time."""
+
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+    def frames(self) -> AsyncIterator[bytes]: ...
+
+
+@runtime_checkable
+class AudioSink(Protocol):
+    """Audio out: plays what the voice renders and can be cut short for barge-in."""
+
+    async def play(self, audio: bytes, fmt: str = "pcm") -> None: ...
+
+    async def stop(self) -> None: ...
+
+
 class EnergyVAD:
     """Speech detection by loudness, with a noise floor that follows the room.
 
@@ -427,7 +447,7 @@ class MicStream:
     PortAudio calls back on its own thread; frames are handed to the loop with
     ``call_soon_threadsafe`` and dropped rather than queued forever when
     nobody is reading — falling behind the microphone is better than growing
-    without bound.
+    without bound.  Implements :class:`AudioSource`.
     """
 
     def __init__(
@@ -507,7 +527,7 @@ class Player:
     on macOS, ``ffplay``/``mpg123`` elsewhere — as a temporary file, so no audio
     decoding library has to be installed.  Raw PCM goes straight to PortAudio.
     :meth:`stop` kills whichever of the two is running, which is what makes
-    barge-in possible.
+    barge-in possible.  Implements :class:`AudioSink`.
     """
 
     #: Command line templates tried in order for encoded audio (mp3, aiff, wav).
@@ -743,6 +763,8 @@ __all__ = [
     "SAMPLE_WIDTH",
     "STREAM_PREBUFFER_S",
     "VAD_AGGRESSIVENESS",
+    "AudioSink",
+    "AudioSource",
     "EnergyVAD",
     "MicStream",
     "Player",

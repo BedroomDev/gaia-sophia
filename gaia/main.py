@@ -18,6 +18,7 @@ from gaia import __version__
 from gaia.api import dashboard as dashboard_api
 from gaia.api import health as health_api
 from gaia.api import heartbeat as heartbeat_api
+from gaia.api import talk as talk_api
 from gaia.api import tools as tools_api
 from gaia.api import webhooks as webhooks_api
 from gaia.api.auth import BasicAuthMiddleware
@@ -94,10 +95,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.search = runtime.search
     app.state.vitals = runtime.vitals
     app.state.heartbeat = runtime.heartbeat
+    app.state.web_voice = runtime.web_voice
 
     app.include_router(health_api.router)
     app.include_router(tools_api.router)
     app.include_router(heartbeat_api.router)
+    app.include_router(talk_api.router)
     app.include_router(webhooks_api.router)
     dashboard_api.mount(app)
     logger.info("Gaia Sophia %s ready with %d scenes", __version__, len(runtime.registry))

@@ -13,6 +13,9 @@ cookie, so ``fetch`` and ``EventSource`` are authenticated in every browser,
 including iPad Safari, which does not always resend Basic credentials. The
 cookie value is an HMAC bound to the user name and the password: changing the
 password invalidates every cookie.
+
+WebSocket handshakes (``/talk/ws``) pass the same gate: browsers send the
+session cookie with the upgrade request, so one login on the page is enough.
 """
 
 from __future__ import annotations
@@ -81,16 +84,20 @@ class BasicAuthMiddleware:
         self._token = session_token(username, password)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or _is_exempt(scope.get("path", "")):
+        kind = scope["type"]
+        if kind not in {"http", "websocket"} or _is_exempt(scope.get("path", "")):
             await self.app(scope, receive, send)
             return
         if self._basic_ok(scope):
-            await self.app(scope, receive, self._with_cookie(scope, send))
+            # Only an HTTP response can carry Set-Cookie; a WebSocket handshake
+            # is let through as it is.
+            reply = self._with_cookie(scope, send) if kind == "http" else send
+            await self.app(scope, receive, reply)
             return
         if self._cookie_ok(scope):
             await self.app(scope, receive, send)
             return
-        await self._deny(send)
+        await (self._deny(send) if kind == "http" else self._deny_websocket(send))
 
     def _basic_ok(self, scope: Scope) -> bool:
         header = _header(scope, b"authorization")
@@ -150,3 +157,7 @@ class BasicAuthMiddleware:
             }
         )
         await send({"type": "http.response.body", "body": body})
+
+    async def _deny_websocket(self, send: Send) -> None:
+        """Refuse the handshake: closing before accept makes uvicorn answer 403."""
+        await send({"type": "websocket.close", "code": 1008, "reason": "Authentication required"})

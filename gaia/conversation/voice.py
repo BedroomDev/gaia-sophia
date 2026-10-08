@@ -39,6 +39,9 @@ is thrown away.  The segmenter still decides alone when a turn ends and what is
 noise, and the speculative transcript passes the same gate as any other.  And
 when somebody starts to speak, the connections to the transcriber, the voice
 and the mind are warmed, so the first request of a conversation finds them open.
+
+The loop is hardware-agnostic: anything satisfying AudioSource/AudioSink will
+do; gaia.conversation.web feeds it from a browser.
 """
 
 from __future__ import annotations
@@ -54,6 +57,8 @@ from typing import Any
 from gaia.config import Settings
 from gaia.conversation import timing
 from gaia.conversation.audio import (
+    AudioSink,
+    AudioSource,
     MicStream,
     Player,
     Segmenter,
@@ -109,15 +114,22 @@ class VoiceLoop:
         *,
         stt: STT | None = None,
         tts: TTS | None = None,
-        mic: Any | None = None,
-        player: Any | None = None,
+        mic: AudioSource | None = None,
+        player: AudioSink | None = None,
         clock: Callable[[], float] = time.monotonic,
         speaker: Speaker | None = None,
+        source: str = VOICE_SOURCE,
+        label: str = VOICE_LABEL,
+        on_state: Callable[[str], None] | None = None,
     ) -> None:
         self.deps = deps
         self.brain = brain
         self.settings = settings
         self.bus = bus if bus is not None else deps.bus
+        #: Where the transcript says it came from, and how it is labelled.
+        self.source = source
+        self.label = label
+        self._on_state = on_state
         #: Whether talking over her interrupts her, changeable while she runs.
         self.barge_in_enabled = settings.barge_in_enabled
         self._clock = clock
@@ -191,6 +203,7 @@ class VoiceLoop:
             "stt": self.settings.stt,
             "tts": self.settings.tts,
             "barge_in": self.barge_in_enabled,
+            "source": self.source,
         }
 
     def set_barge_in(self, enabled: bool) -> bool:
@@ -773,8 +786,8 @@ class VoiceLoop:
                 self.brain,
                 self.deps,
                 self.settings,
-                source=VOICE_SOURCE,
-                label=VOICE_LABEL,
+                source=self.source,
+                label=self.label,
             )
             await self._session.start()
         return self._session
@@ -822,6 +835,11 @@ class VoiceLoop:
             return
         self._state = state
         self._publish("session_state", state=state)
+        if self._on_state is not None:
+            try:
+                self._on_state(state)
+            except Exception:
+                logger.exception("on_state callback failed for %s", state)
 
     def _publish(self, type: str, **data: Any) -> None:
         """Announce something on the bus; never raises."""

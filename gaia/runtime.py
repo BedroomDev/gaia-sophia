@@ -48,6 +48,9 @@ class Runtime:
     #: Gaia's one mouth, shared by the voice loop and the heartbeat's
     #: reflections; built on first need by :meth:`ensure_speaker`.
     speaker: Any | None = None
+    #: The browser conversations (``/talk``), a
+    #: :class:`~gaia.conversation.web.WebVoiceManager`; ``None`` if it could not be built.
+    web_voice: Any | None = None
     #: Background warm-up tasks, referenced so they are not collected mid-run.
     _warm_tasks: set[Any] = field(default_factory=set, repr=False)
 
@@ -99,6 +102,7 @@ class Runtime:
 
     async def stop(self) -> None:
         """Put it back to sleep. Safe to call without a preceding :meth:`start`."""
+        await self.stop_web_voice()
         await self.stop_voice()
         await self._stop_heartbeat()
         if self.speaker is not None:
@@ -107,6 +111,15 @@ class Runtime:
             except Exception:
                 logger.exception("Could not close the speaker")
         await self.devices.stop()
+
+    async def stop_web_voice(self) -> None:
+        """End every browser conversation; a failure is logged, never raised."""
+        if self.web_voice is None:
+            return
+        try:
+            await self.web_voice.stop_all()
+        except Exception:
+            logger.exception("Could not stop the browser conversations")
 
     async def _start_heartbeat(self) -> None:
         if self.heartbeat is None or not self.settings.heartbeat_enabled:
@@ -244,7 +257,7 @@ def build_runtime(settings: Settings) -> Runtime:
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
     store, search = _build_knowledge(settings)
     vitals, engine = _build_heartbeat(orchestrator, registry, settings, bus, store)
-    return Runtime(
+    runtime = Runtime(
         settings=settings,
         registry=registry,
         devices=devices,
@@ -255,6 +268,19 @@ def build_runtime(settings: Settings) -> Runtime:
         vitals=vitals,
         heartbeat=engine,
     )
+    runtime.web_voice = _build_web_voice(runtime)
+    return runtime
+
+
+def _build_web_voice(runtime: Runtime) -> Any | None:
+    """Build the manager of browser conversations; without it ``/talk`` is simply off."""
+    try:
+        from gaia.conversation.web import WebVoiceManager
+
+        return WebVoiceManager(runtime)
+    except Exception:
+        logger.exception("Could not build the browser voice, continuing without it")
+        return None
 
 
 def _build_knowledge(settings: Settings) -> tuple[Any | None, Any | None]:

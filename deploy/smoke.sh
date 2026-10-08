@@ -238,6 +238,8 @@ if [ "${CODE}" = "200" ]; then
 else
   fail "8 GET /health -> ${CODE} (want 200)"
 fi
+req GET /talk/status auth
+expect "8 GET /talk/status" 200
 req POST /dashboard/control/set_scene auth '{"scene":"idle","transition_seconds":2}'
 expect "8 set_scene idle (back to rest)" 200
 

@@ -15,7 +15,7 @@ and the health check comes from the Dockerfile.
 
 | Works on the server | Does not work on the server |
 | --- | --- |
-| `/dashboard` with the scene and sphere controls | Listening and speaking. You cannot talk to her on the server: there is no microphone and no loudspeaker. For a spoken conversation run her on a machine that has both: `./run.sh` |
+| `/dashboard` with the scene and sphere controls | Listening and speaking through the server's own hardware (there is none). Talking to her **in the browser** works: see section 11 |
 | `/sphere` and `/projection` as live views | Spoken reflections (`GAIA_REFLECTION_VOICE=false`, `GAIA_TTS=none` are fixed in the image) |
 | Heartbeat and written musings (thoughts on the feed) | WLED / MQTT / OSC hardware. The sphere and projection drivers are `null`: a server cannot reach a tent network, so the hosted pages are views, not outputs |
 | The live feed (`/heartbeat/stream`, `/events`, see `docs/FEED.md`) | |
@@ -29,7 +29,7 @@ The Voice Start/Stop buttons are visible but cannot start anything on the server
 conversation to `knowledge/conversations`, but it runs in its own process: the
 hosted pages do not move with it.
 
-Not built yet: browser microphone and audio, a text box in the dashboard.
+Not built yet: a text box in the dashboard.
 
 ## 2. What is in the image
 
@@ -115,7 +115,10 @@ the user is `GAIA_BASIC_AUTH_USER` (default `gaia`).
 
 - **Protected:** every page, `/dashboard/*` including the controls
   (`POST /dashboard/control/set_scene`, `/set_sphere`, `/voice`), `/health`,
-  `/heartbeat`, `/heartbeat/stream`, `/events`, `/docs`, `/static/*`.
+  `/heartbeat`, `/heartbeat/stream`, `/events`, `/docs`, `/static/*`, `/talk`,
+  `/talk/status` and the WebSocket `/talk/ws`. The WebSocket handshake carries
+  the session cookie, so the login on the page is enough; without it the
+  upgrade is refused with 403.
 - **Not behind the login, on purpose:**
   - `/healthz` returns `{"ok": true}` so the health check and monitors work
     without credentials.
@@ -305,3 +308,27 @@ contains a `.env`; pass settings with `-e`.
   the Dockerfile and is the one dependency not checked against the lock's
   hashes. A permanent fix is a `[tool.uv.sources]` entry for the PyTorch CPU
   index in `pyproject.toml` and a re-lock.
+
+## 11. Voice in the browser
+
+Visitors can talk to her at `/talk` with their own microphone. Change in
+Coolify:
+
+- `GAIA_WEB_VOICE_ENABLED=true`
+- `GAIA_WEB_VOICE_TTS=elevenlabs` (or `auto`)
+- `GAIA_ELEVENLABS_VOICE_ID=<a voice that exists in the account>`. The id in
+  the template does not, according to its comment.
+- `GAIA_OPENROUTER_API_KEY` set.
+- `GAIA_STT=auto` is enough (Scribe through the existing key).
+- `GAIA_VOICE_ENABLED=false` and `GAIA_TTS=none` stay: they only concern the
+  dome.
+
+Traefik/Coolify: WebSockets run over the same host and port, no extra
+configuration.
+
+Check: `curl -u gaia:... https://<host>/talk/status` answers with
+`"enabled": true`. Then open `https://<host>/talk` in a browser.
+
+Costs: every conversation uses Scribe, OpenRouter and ElevenLabs TTS.
+
+Only one conversation runs at a time (`GAIA_WEB_VOICE_MAX_SESSIONS=1`).

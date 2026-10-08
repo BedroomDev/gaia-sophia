@@ -1,0 +1,253 @@
+/* /talk — speak with Gaia from a browser: projection and sphere above, subtitles and a big button below. */
+
+:root {
+  --bg: #06080b;
+  --panel: #10131a;
+  --edge: #1e222c;
+  --ink: #e8ebf2;
+  --ink-dim: #8b93a6;
+  --ink-faint: #5b6273;
+  --listen: #48bb78;
+  --think: #f6ad55;
+  --speak: #4fd1c5;
+  --danger: #fc8181;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  min-height: 100%;
+  background: #06080b;
+  color: var(--ink);
+  font-family: system-ui, sans-serif;
+  font-size: 16px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.talk {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+           max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+
+/* ---------- stage: projection 16:9 with the sphere overlaid bottom right ---------- */
+
+.stage {
+  position: relative;
+  width: min(100%, calc(60vh * 16 / 9));
+  aspect-ratio: 16 / 9;
+  max-height: 60vh;
+  background: #000;
+  border: 1px solid var(--edge);
+  overflow: hidden;
+}
+
+.stage iframe {
+  display: block;
+  border: 0;
+  background: #000;
+}
+
+.projection-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.sphere-frame {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 34%;
+  aspect-ratio: 1;
+  border-left: 1px solid var(--edge);
+  border-top: 1px solid var(--edge);
+}
+
+@media (max-width: 699px) {
+  .stage {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    aspect-ratio: auto;
+    max-height: none;
+    border: 0;
+    background: none;
+    gap: 10px;
+  }
+  .sphere-frame,
+  .projection-frame {
+    position: static;
+    border: 1px solid var(--edge);
+  }
+  .sphere-frame {
+    order: -1;
+    align-self: center;
+    width: min(60%, 34vh);
+    height: auto;
+  }
+  .projection-frame {
+    width: 100%;
+    height: auto;
+    aspect-ratio: 16 / 9;
+  }
+}
+
+/* ---------- panel ---------- */
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  width: min(100%, 760px);
+}
+
+.state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 6px 14px;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--ink-dim);
+  font-size: 0.78rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.state-pill .dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--ink-faint);
+  transition: background 300ms ease;
+}
+
+body[data-state="connecting"] .state-pill .dot { background: var(--ink-dim); animation: pulse 1s ease-in-out infinite; }
+body[data-state="idle"] .state-pill .dot { background: var(--ink-dim); }
+body[data-state="listening"] .state-pill .dot { background: var(--listen); }
+body[data-state="thinking"] .state-pill .dot { background: var(--think); animation: pulse 0.9s ease-in-out infinite; }
+body[data-state="speaking"] .state-pill .dot { background: var(--speak); animation: breathe 1.6s ease-in-out infinite; }
+body[data-state="busy"] .state-pill .dot,
+body[data-state="error"] .state-pill .dot { background: var(--danger); }
+
+/* ---------- subtitles ---------- */
+
+.subtitles {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-height: 5.5em;
+  text-align: center;
+}
+
+.subtitles p { margin: 0; overflow-wrap: anywhere; }
+.subtitles p:empty { display: none; }
+
+.you {
+  color: var(--ink-dim);
+  font-size: 0.95rem;
+}
+.you::before { content: "you: "; color: var(--ink-faint); }
+
+.her {
+  font-size: 1.35rem;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+.thinking {
+  color: var(--think);
+  font-size: 0.85rem;
+  font-style: italic;
+  opacity: 0.85;
+}
+
+/* ---------- controls ---------- */
+
+.controls {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.talk-button {
+  min-width: 96px;
+  min-height: 96px;
+  padding: 0 18px;
+  border: 2px solid var(--edge);
+  border-radius: 50%;
+  background: var(--panel);
+  color: var(--ink);
+  font: 600 1.05rem/1 system-ui, sans-serif;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: border-color 300ms ease, background 300ms ease, transform 120ms ease;
+}
+.talk-button:active { transform: scale(0.96); }
+.talk-button:disabled { opacity: 0.4; cursor: not-allowed; }
+.talk-button:focus-visible { outline: 2px solid var(--speak); outline-offset: 4px; }
+
+body[data-state="connecting"] .talk-button { border-color: var(--ink-dim); }
+body[data-state="idle"] .talk-button,
+body[data-state="listening"] .talk-button { border-color: var(--listen); }
+body[data-state="thinking"] .talk-button { border-color: var(--think); animation: pulse 0.9s ease-in-out infinite; }
+body[data-state="speaking"] .talk-button { border-color: var(--speak); animation: breathe 1.6s ease-in-out infinite; }
+body[data-state="busy"] .talk-button,
+body[data-state="error"] .talk-button { border-color: var(--danger); }
+
+.level {
+  --level: 0;
+  width: 160px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--edge);
+  overflow: hidden;
+}
+.level i {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--listen);
+  transform: scaleX(var(--level));
+  transform-origin: left center;
+  transition: transform 60ms linear;
+}
+
+.message {
+  margin: 0;
+  color: var(--ink-dim);
+  font-size: 0.9rem;
+  text-align: center;
+}
+body[data-state="busy"] .message,
+body[data-state="error"] .message { color: var(--danger); }
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+@keyframes breathe {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.06); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; }
+}

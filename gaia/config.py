@@ -123,6 +123,16 @@ class Settings(BaseSettings):
     stt_early_silence_s: float = 0.3
     recall_translation_budget_s: float = 0.0
 
+    # web voice (a browser as microphone and loudspeaker: gaia.conversation.web)
+    web_voice_enabled: bool = False
+    web_voice_tts: str = "auto"  # auto|elevenlabs|none — the browser can only play pcm
+    web_voice_max_sessions: int = 1
+    web_barge_in_enabled: bool = True
+    web_barge_in_grace_s: float = 0.6
+    web_barge_in_min_speech_s: float = 0.5
+    #: After the last chunk has been sent, how long the browser is assumed to still be playing.
+    web_playback_tail_s: float = 0.3
+
     # brain
     recall_k: int = 4
     recall_max_chars: int = 2000

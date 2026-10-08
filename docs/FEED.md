@@ -89,6 +89,7 @@ with httpx.stream("GET", "http://gaia.local:8000/heartbeat/stream", timeout=None
 
 Notes
 - The projection machine must reach the Gaia laptop on port 8000 (same LAN or tunnel).
+- A conversation held in the browser (`/talk`) produces exactly the same events as one in the dome — `session_state`, `user_utterance`, `agent_utterance(_delta)`, `thinking`, `turn_latency`, `segment_dropped`, `conversation_started/ended/logged`; its transcript is written with `source: gaia-web` and the `-web.md` suffix.
 - `agent_utterance` arrives once per completed reply. In streaming mode
   (`GAIA_VOICE_STREAMING=true`, the default) `agent_utterance_delta` additionally
   fires once per spoken sentence while she answers — not per token. Use the deltas

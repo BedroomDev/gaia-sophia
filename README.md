@@ -171,9 +171,9 @@ spoken conversation run `./run.sh` on a machine that has both. Set
 
 ## The pages
 
-All three are plain HTML and ES modules served by the server itself: no build
+All four are plain HTML and ES modules served by the server itself: no build
 step, no CDN. They read the live event stream (`/heartbeat/stream`) and need no
-secret. With `GAIA_BASIC_AUTH_PASSWORD` set, all three sit behind a login;
+secret. With `GAIA_BASIC_AUTH_PASSWORD` set, all four sit behind a login;
 without it they are open to anyone who can reach the port.
 
 | URL | What it is |
@@ -181,6 +181,7 @@ without it they are open to anyone who can reach the port.
 | `/dashboard` | The control panel for a human operator |
 | `/sphere` | Full-screen view of the sphere, black background, for a spare screen or tablet |
 | `/projection` | Full-screen generative projection: scenes, subtitles, text and images |
+| `/talk` | Talk to her from a browser: microphone in, her voice out, sphere and projection alongside |
 
 ### `/dashboard`
 
@@ -200,7 +201,7 @@ reach the port.
   last ten.
 - **ignored: N**: how many segments were heard but not turned into a turn
   (`segment_dropped`), with the last reason.
-- Links to `/sphere` and `/projection`.
+- Links to `/sphere`, `/projection` and `/talk`.
 
 ### `/sphere`
 
@@ -239,6 +240,24 @@ there is no mesh warp or edge blending.
 | `?captions=0` | no subtitles |
 | `?user=1` | also show what the visitor says |
 | `?debug=1` | test hooks: keys `1`-`6` switch scenes |
+
+### `/talk`
+
+A visitor opens the page, taps **Talk** and allows the microphone. From then on
+she listens, thinks and speaks: the page shows which of the three she is in,
+plays her ElevenLabs voice, and lets the visitor interrupt her by speaking over
+her (barge-in). Subtitles come from the event feed, and `/sphere` and
+`/projection` are embedded alongside as iframes.
+
+Requirements: `GAIA_WEB_VOICE_ENABLED=true`, an ElevenLabs key with
+`GAIA_ELEVENLABS_VOICE_ID` set to a voice that exists in the account, and an
+OpenRouter key.
+
+- Only one browser conversation runs at a time. The page waits while the
+  dome's own voice loop is running.
+- On iOS sound only starts after the tap, and the silent switch is respected:
+  if she seems mute, check the switch.
+- The conversation is written to `knowledge/conversations/<date>_<hhmm>-web.md`.
 
 ## Voice
 
@@ -280,6 +299,28 @@ curl -s -X POST localhost:8000/tools/voice -H "$H" \
   -H "Content-Type: application/json" \
   -d '{"action": "set_barge_in", "enabled": false}' | jq
 ```
+
+### Talking to her from a browser
+
+The `/talk` page uses the same engine as the dome (VAD, Scribe, the brain,
+ElevenLabs, `turn_latency`); only the microphone and the loudspeaker are the
+visitor's browser. The dome's own settings (`GAIA_TTS`, `GAIA_BARGE_IN_*`,
+`GAIA_VOICE_ENABLED`) stay untouched.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `GAIA_WEB_VOICE_ENABLED` | `false` | Switches the browser voice on |
+| `GAIA_WEB_VOICE_TTS` | `auto` | `auto` = `elevenlabs` when the key and voice id are set, else `none`. `say` is not possible: the browser only plays PCM |
+| `GAIA_WEB_VOICE_MAX_SESSIONS` | `1` | Browser conversations at the same time |
+| `GAIA_WEB_BARGE_IN_ENABLED` | `true` | Whether speaking over her cuts her off |
+| `GAIA_WEB_BARGE_IN_GRACE_S` | `0.6` | Opening seconds of a reply without interruption |
+| `GAIA_WEB_BARGE_IN_MIN_SPEECH_S` | `0.5` | Unbroken voice needed to count as interruption |
+| `GAIA_WEB_PLAYBACK_TAIL_S` | `0.3` | Quiet window after her reply before the mic is trusted again |
+
+Protocol: the WebSocket `/talk/ws` carries binary PCM16, 16 kHz mono, in both
+directions, plus JSON control messages (`hello`, `state`, `audio_start`,
+`audio_end`, `audio_stop`, `busy`, `bye`). Subtitles arrive over
+`/heartbeat/stream`. `GET /talk/status` reports whether it is on.
 
 ### Talking to her in the terminal
 

@@ -9,9 +9,12 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.applications import Starlette
+from starlette.routing import WebSocketRoute
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from gaia import main as gaia_main
-from gaia.api.auth import SESSION_COOKIE, session_token
+from gaia.api.auth import SESSION_COOKIE, BasicAuthMiddleware, session_token
 from gaia.config import Settings
 from gaia.main import GaiaServer, create_app
 
@@ -73,6 +76,9 @@ PROTECTED_GETS = [
     "/sphere",
     "/projection",
     "/static/dashboard/dashboard.js",
+    "/talk",
+    "/talk/status",
+    "/static/talk/talk.js",
 ]
 
 
@@ -260,3 +266,67 @@ def test_run_is_quiet_about_the_login_when_a_password_is_set(
     gaia_main.run()
 
     assert "GAIA_BASIC_AUTH_PASSWORD" not in caplog.text
+
+
+def test_the_talk_socket_needs_a_login(client: TestClient) -> None:
+    with pytest.raises(WebSocketDisconnect) as info:
+        with client.websocket_connect("/talk/ws"):
+            pass
+    assert info.value.code == 1008
+
+    # With the login the handshake gets through to the route, which then says
+    # that browser voice is switched off (it is in make_settings).
+    with client.websocket_connect("/talk/ws", headers=AUTH) as websocket:
+        busy = websocket.receive_json()
+        assert busy["type"] == "busy"
+        assert busy["reason"] == "disabled"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            websocket.receive_json()
+    assert closed.value.code == 4000
+
+
+# --- WebSocket handshakes (a minimal app, independent of the Gaia routes) ---
+
+
+async def _say_hi(websocket: WebSocket) -> None:
+    await websocket.accept()
+    await websocket.send_text("hi")
+    await websocket.close()
+
+
+@pytest.fixture
+def ws_client():
+    app = Starlette(routes=[WebSocketRoute("/ws", _say_hi), WebSocketRoute("/healthz", _say_hi)])
+    with TestClient(BasicAuthMiddleware(app, username=USER, password=PASSWORD)) as test_client:
+        yield test_client
+
+
+def test_a_websocket_without_a_login_is_refused(ws_client: TestClient) -> None:
+    with pytest.raises(WebSocketDisconnect) as info:
+        with ws_client.websocket_connect("/ws"):
+            pass
+    assert info.value.code == 1008
+
+
+def test_a_websocket_with_basic_credentials_connects(ws_client: TestClient) -> None:
+    with ws_client.websocket_connect("/ws", headers=AUTH) as websocket:
+        assert websocket.receive_text() == "hi"
+
+
+def test_a_websocket_with_the_session_cookie_connects(ws_client: TestClient) -> None:
+    cookie = {"Cookie": f"{SESSION_COOKIE}={session_token(USER, PASSWORD)}"}
+    with ws_client.websocket_connect("/ws", headers=cookie) as websocket:
+        assert websocket.receive_text() == "hi"
+
+
+def test_a_websocket_with_a_forged_cookie_is_refused(ws_client: TestClient) -> None:
+    forged = {"Cookie": f"{SESSION_COOKIE}={session_token(USER, 'wrong')}"}
+    with pytest.raises(WebSocketDisconnect) as info:
+        with ws_client.websocket_connect("/ws", headers=forged):
+            pass
+    assert info.value.code == 1008
+
+
+def test_an_exempt_websocket_path_needs_nothing(ws_client: TestClient) -> None:
+    with ws_client.websocket_connect("/healthz") as websocket:
+        assert websocket.receive_text() == "hi"

@@ -262,6 +262,7 @@ async def test_the_status_says_what_she_is_using(settings: Settings, bus: EventB
         "stt": "whisper",
         "tts": "none",
         "barge_in": True,
+        "source": "gaia-voice",
     }
 
 

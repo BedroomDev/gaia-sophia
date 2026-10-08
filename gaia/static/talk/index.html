@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Gaia Sophia — talk</title>
+  <link rel="stylesheet" href="/static/talk/talk.css">
+</head>
+<body data-state="off">
+  <main class="talk">
+    <section class="stage">
+      <iframe class="projection-frame" id="projection-frame" src="/projection?captions=0" title="projection" allow="fullscreen"></iframe>
+      <iframe class="sphere-frame" id="sphere-frame" src="/sphere?size=70" title="sphere"></iframe>
+    </section>
+    <section class="panel">
+      <p class="state-pill" id="state-pill"><span class="dot"></span><span id="state-text">tap to talk</span></p>
+      <div class="subtitles" aria-live="polite">
+        <p class="you" id="you"></p>
+        <p class="her" id="her"></p>
+        <p class="thinking" id="thinking" hidden></p>
+      </div>
+      <div class="controls">
+        <button type="button" class="talk-button" id="talk-button">Talk</button>
+        <div class="level" aria-hidden="true"><i id="level-bar"></i></div>
+      </div>
+      <p class="message" id="message" hidden></p>
+    </section>
+  </main>
+  <script type="module" src="/static/talk/talk.js"></script>
+</body>
+</html>
