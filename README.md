@@ -382,6 +382,16 @@ one job per event and round (`gaia-prep --distill`, `gaia-ingest`, overview).
   of its own.
 - **Errors** (invalid token, rate limit) show on the page. **Sync now** does a
   full listing.
+- **Rate limits.** Descript documents 1000 requests per hour per user and
+  enforces it as a sliding window (about 16 calls inside one minute already
+  hit it); a short burst window on top was observed too. The sync keeps
+  `GAIA_DESCRIPT_MIN_CALL_INTERVAL_S` (4 s) between two calls. On a 429 it
+  waits exactly the `Retry-After` Descript names (doubled only without the
+  header or when limited again within 2 minutes) and then goes on by itself,
+  from where the round broke off: compositions already looked at for the
+  project's current version are not exported again. The page shows the
+  countdown, the calls of the last hour and, when Descript sends them, the
+  requests used and left this hour.
 - **Live status.** While a round runs the page shows what she is doing (listing the drive, reading a composition, handing files to the pipeline) with the round's counters and polls every 3 s; below it the last round's summary with links to its jobs, and a countdown to the next automatic look.
 - **Folders.** /memory shows the drive's folder tree with, per folder, how many projects it holds, how many she has looked at and how their compositions ended (in her memory, on their way, skipped, duplicates, failed, to go). Choose folders, **Save selection**; the next round lists the whole drive. **Refresh folders** re-reads the tree without exporting anything. With `GAIA_DESCRIPT_REQUIRE_SELECTION` (default on) nothing is exported until a selection is saved — the page says "waiting for a folder selection"; the tree still fills, so you can choose before the first run. The selection lives in `data/descript_sync.json`.
 
@@ -395,7 +405,7 @@ one job per event and round (`gaia-prep --distill`, `gaia-ingest`, overview).
 | `GAIA_DESCRIPT_POLL_MINUTES` | `5` | minutes between two looks at the drive; 0 = only on "Sync now" |
 | `GAIA_DESCRIPT_MIN_WORDS` | `20` | shorter transcripts are skipped |
 | `GAIA_DESCRIPT_MAX_PER_SYNC` | `10` | compositions handed to the pipeline per round |
-| `GAIA_DESCRIPT_MIN_CALL_INTERVAL_S` | `1.5` | pause between two Descript API calls, in seconds |
+| `GAIA_DESCRIPT_MIN_CALL_INTERVAL_S` | `4` | pause between two Descript API calls, in seconds; 1000 requests per hour = one every 3.6 s, 4 s keeps her under it |
 | `GAIA_DESCRIPT_DUPLICATE_THRESHOLD` | `0.8` | overlap at or above which a transcript counts as a duplicate |
 | `GAIA_DESCRIPT_TIMEOUT_S` | `90` | timeout of a Descript API call, in seconds |
 

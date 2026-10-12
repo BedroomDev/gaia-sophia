@@ -29,6 +29,10 @@ memory pipeline.  What it saw and decided lives in ``data/descript_sync.json``.
 * While a round runs, ``DescriptSyncer.progress`` says what it is doing;
   ``SyncManifest.last_round`` keeps what the last round did (also a failed or
   waiting one).
+* A 429 waits exactly Descript's ``Retry-After`` (doubled only without the
+  header or when limited again within ``RATE_LIMIT_WINDOW_S``); the loop then
+  goes on by itself.  ``CompositionEntry.checked_for`` lets the resumed round
+  skip compositions already looked at for the project's current version.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ import json
 import logging
 import os
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -79,9 +84,17 @@ MANIFEST_FILE = "descript_sync.json"
 INBOX_SUBDIR = "descript"
 SOURCE = "descript"
 CURSOR_OVERLAP_S = 120
-#: Shortest wait after a 429; doubled per further 429 in a row, up to 2**4 times.
-MIN_RATE_LIMIT_WAIT_S = 60.0
+#: Descript's documented budget: 1000 requests per hour per user.
+DESCRIPT_LIMIT_PER_HOUR = 1000
+#: A 429 this soon after the previous one counts as "limited again in the same
+#: window" and doubles the wait (as does a 429 without ``Retry-After``).
+RATE_LIMIT_WINDOW_S = 120.0
+#: Doublings of the wait at most (2**4 times the base).
 MAX_RATE_LIMIT_DOUBLINGS = 4
+#: After the wait, the loop looks again this much later (Descript counts in seconds).
+RATE_LIMIT_SLACK_S = 1.0
+#: The window over which ``calls_last_hour`` counts the API calls.
+CALL_WINDOW_S = 3600.0
 INITIAL_DELAY_S = 20.0
 MAX_ENTRIES_SHOWN = 20
 TASK_NAME = "gaia-descript-sync"
@@ -139,6 +152,9 @@ class CompositionEntry(BaseModel):
     job_id: str = ""
     synced_at: str = ""
     forced: bool = False
+    #: The project ``updated_at`` this composition was last fully looked at for;
+    #: a round resumed after an abort skips it while the project is unchanged.
+    checked_for: str = ""
 
 
 class ProjectEntry(BaseModel):
@@ -382,6 +398,22 @@ def _unlink(path: Path) -> None:
         path.unlink()
 
 
+def rate_limit_defaults(interval_s: float = 0.0) -> dict[str, Any]:
+    """The ``rate_limit`` part of the snapshot before any 429."""
+    return {
+        "limited": False,
+        "retry_at": "",
+        "retry_after_s": 0.0,
+        "remaining": None,
+        "consumed": None,
+        "limited_at": "",
+        "strikes": 0,
+        "limit_per_hour": DESCRIPT_LIMIT_PER_HOUR,
+        "interval_s": interval_s,
+        "calls_last_hour": 0,
+    }
+
+
 def round_summary(rnd: SyncRound, started: str, finished: str) -> dict[str, Any]:
     """``last_round``: the round's counters plus when it ran and how long."""
     try:
@@ -418,11 +450,19 @@ class DescriptSyncer:
         self.manifest = SyncManifest()
         self._lock = asyncio.Lock()
         self._wake = asyncio.Event()
+        #: Set with ``_wake`` when the loop should only recompute its wait (a 429 outside a round).
+        self._retime = False
         self._full_requested = False
         self._forced: list[tuple[str, str]] = []
         self._retry_not_before: float = 0.0
         self._rate_limit_strikes = 0
+        #: ``time.monotonic()`` of the last 429; ``None`` before the first.
+        self._limited_mono: float | None = None
+        #: What the last 429 said (for the /memory page); see :func:`rate_limit_defaults`.
+        self._rate_limit: dict[str, Any] = rate_limit_defaults()
         self._last_call: float | None = None
+        #: ``time.monotonic()`` of every API call in the last hour.
+        self._call_times: deque[float] = deque()
         #: The round whose API calls the pacer counts; ``None`` outside the round body.
         self._current: SyncRound | None = None
         self._task: asyncio.Task[None] | None = None
@@ -561,9 +601,20 @@ class DescriptSyncer:
             if rest > 0:
                 await asyncio.sleep(rest)
         self._last_call = time.monotonic()
+        self._call_times.append(self._last_call)
+        self._prune_calls(self._last_call)
         if rnd is not None:
             rnd.calls += 1
             self._progress(rnd, calls=rnd.calls)
+
+    def _prune_calls(self, now: float) -> None:
+        while self._call_times and now - self._call_times[0] > CALL_WINDOW_S:
+            self._call_times.popleft()
+
+    def calls_last_hour(self) -> int:
+        """API calls in the last :data:`CALL_WINDOW_S` seconds (not persisted)."""
+        self._prune_calls(time.monotonic())
+        return len(self._call_times)
 
     async def _pace_hook(self) -> None:
         """``before_request`` of a client that paces each HTTP request itself."""
@@ -582,13 +633,60 @@ class DescriptSyncer:
             await self._pace(rnd)
 
     def _rate_limit_wait(self, retry_after_s: float | None) -> float:
-        """Seconds to wait after this 429: doubled per 429 in a row."""
-        self._rate_limit_strikes += 1
-        base = max(
-            retry_after_s if retry_after_s is not None else DEFAULT_RETRY_AFTER_S,
-            MIN_RATE_LIMIT_WAIT_S,
-        )
+        """Seconds to wait after this 429: exactly ``Retry-After`` when Descript names it.
+
+        The wait doubles per strike only when the header is missing or the
+        previous 429 lies less than :data:`RATE_LIMIT_WINDOW_S` back (limited
+        again in the same window); otherwise the strikes start over at one.
+        """
+        now = time.monotonic()
+        repeated = self._limited_mono is not None and now - self._limited_mono < RATE_LIMIT_WINDOW_S
+        if retry_after_s is None or repeated:
+            self._rate_limit_strikes += 1
+        else:
+            self._rate_limit_strikes = 1
+        self._limited_mono = now
+        base = retry_after_s if retry_after_s is not None else DEFAULT_RETRY_AFTER_S
         return base * 2 ** min(self._rate_limit_strikes - 1, MAX_RATE_LIMIT_DOUBLINGS)
+
+    def _rate_limited(self, exc: DescriptRateLimited) -> float:
+        """Note a 429: the wait, :attr:`_rate_limit` and ``last_error``; returns the wait."""
+        given = exc.retry_after_s is not None and getattr(exc, "retry_after_given", True)
+        wait_s = self._rate_limit_wait(exc.retry_after_s if given else None)
+        self._retry_not_before = time.monotonic() + wait_s
+        remaining = getattr(exc, "remaining", None)
+        consumed = getattr(exc, "consumed", None)
+        now = self._now()
+        self._rate_limit.update(
+            limited=True,
+            retry_at=(now + timedelta(seconds=wait_s))
+            .astimezone(UTC)
+            .isoformat(timespec="seconds"),
+            retry_after_s=round(wait_s, 1),
+            remaining=remaining,
+            consumed=consumed,
+            limited_at=now.astimezone(UTC).isoformat(timespec="seconds"),
+            strikes=self._rate_limit_strikes,
+        )
+        message = f"rate limited by Descript — retrying in {int(wait_s)} s"
+        if remaining is not None:
+            message += f", {remaining} of {DESCRIPT_LIMIT_PER_HOUR} requests left this hour"
+        self.manifest.last_error = message
+        return wait_s
+
+    def _expire_rate_limit(self) -> None:
+        """Lift ``limited`` once the wait is over."""
+        if self._rate_limit["limited"] and time.monotonic() >= self._retry_not_before:
+            self._rate_limit["limited"] = False
+            self._rate_limit["retry_at"] = ""
+
+    def rate_limit_snapshot(self) -> dict[str, Any]:
+        self._expire_rate_limit()
+        return {
+            **self._rate_limit,
+            "interval_s": float(self.settings.descript_min_call_interval_s or 0),
+            "calls_last_hour": self.calls_last_hour(),
+        }
 
     async def refresh_folders(self) -> bool:
         """List the drive and rebuild only the folder index; ``False`` while a round runs."""
@@ -606,11 +704,10 @@ class DescriptSyncer:
                 await self._asave()
                 raise
             except DescriptRateLimited as exc:
-                wait_s = self._rate_limit_wait(exc.retry_after_s)
-                self._retry_not_before = time.monotonic() + wait_s
-                self.manifest.last_error = (
-                    f"rate limited by Descript, trying again in {int(wait_s)} s"
-                )
+                self._rate_limited(exc)
+                self._set_next_sync()
+                self._retime = True  # the loop only recomputes its wait, no round now
+                self._wake.set()
                 await self._asave()
                 raise
             except DescriptError as exc:
@@ -639,6 +736,9 @@ class DescriptSyncer:
         return minutes * 60 if minutes > 0 else None
 
     def _set_next_sync(self) -> None:
+        if self._rate_limit["limited"] and time.monotonic() < self._retry_not_before:
+            self.next_sync = self._rate_limit["retry_at"]  # the loop goes on by itself then
+            return
         seconds = self._poll_seconds()
         self.next_sync = (
             (self._now() + timedelta(seconds=seconds)).astimezone(UTC).isoformat(timespec="seconds")
@@ -646,16 +746,33 @@ class DescriptSyncer:
             else ""
         )
 
+    def _wait_timeout(self) -> float | None:
+        """How long the loop sleeps: a poll, or less while a 429's wait runs out.
+
+        After a 429 the loop does not wait for the next poll: it looks again
+        :data:`RATE_LIMIT_SLACK_S` after the wait (a normal incremental round
+        that goes on from the frozen cursor).
+        """
+        poll = self._poll_seconds()
+        if not self._rate_limit["limited"]:
+            return poll
+        rest = max(self._retry_not_before - time.monotonic(), 0.0) + RATE_LIMIT_SLACK_S
+        return rest if poll is None else min(poll, rest)
+
     async def _run(self) -> None:
         await asyncio.sleep(self.initial_delay_s)
         if self._poll_seconds() is not None:
             self._wake.set()  # with polling on, the first look comes right after the delay
         while True:
+            woke = True
             try:
-                await asyncio.wait_for(self._wake.wait(), self._poll_seconds())
+                await asyncio.wait_for(self._wake.wait(), self._wait_timeout())
             except TimeoutError:
-                pass
+                woke = False
             self._wake.clear()
+            retime, self._retime = self._retime, False
+            if woke and retime and not (self._full_requested or self._forced):
+                continue  # only woken to sleep until the 429's wait is over
             full = self._full_requested
             self._full_requested = False
             try:
@@ -692,6 +809,7 @@ class DescriptSyncer:
                 "calls": 0,
             }
             self._dropped = []
+            self._expire_rate_limit()
             try:
                 if self.reconcile(save=False):
                     await self._asave()
@@ -723,11 +841,7 @@ class DescriptSyncer:
                 self.manifest.last_error = UNAUTHORIZED_ERROR
             except DescriptRateLimited as exc:
                 limited = True
-                wait_s = self._rate_limit_wait(exc.retry_after_s)
-                self._retry_not_before = time.monotonic() + wait_s
-                self.manifest.last_error = (
-                    f"rate limited by Descript, trying again in {int(wait_s)} s"
-                )
+                self._rate_limited(exc)
                 logger.warning("descript sync: %s", self.manifest.last_error)
             except (DescriptError, OSError) as exc:
                 logger.warning("descript sync failed: %s", exc)
@@ -892,6 +1006,13 @@ class DescriptSyncer:
             centry.name = composition.name
             centry.duration_s = round(float(composition.duration or 0.0), 1)
             centry.title = title_for(project, composition, count)
+            if (
+                project.updated_at
+                and centry.checked_for == project.updated_at
+                and centry.state not in RETRY_STATES
+            ):
+                rnd.unchanged += 1  # looked at for this version before the last round broke off
+                continue
             self._progress(rnd, phase="reading", project=project.name, composition=composition.name)
             try:
                 await self._pace_call(rnd)
@@ -907,6 +1028,7 @@ class DescriptSyncer:
             comp_text = comparable(norm.body)
             sha = hashlib.sha256(comp_text.encode("utf-8")).hexdigest()
             if centry.text_sha256 == sha and centry.state not in RETRY_STATES:
+                centry.checked_for = project.updated_at
                 continue  # same words as last time
             centry.text_sha256 = sha
             centry.words = norm.words
@@ -917,6 +1039,7 @@ class DescriptSyncer:
                 await self._drop_session(centry)
                 centry.state = STATE_SKIPPED
                 centry.reason = f"too short ({norm.words} words)"
+                centry.checked_for = project.updated_at
                 rnd.skipped += 1
                 continue
             dup = await asyncio.to_thread(
@@ -929,9 +1052,11 @@ class DescriptSyncer:
                 await self._drop_session(centry)
                 centry.state = STATE_DUPLICATE
                 centry.duplicate_of, centry.score = dup[0], round(dup[1], 3)
+                centry.checked_for = project.updated_at
                 rnd.duplicates += 1
                 continue
             await self._queue(rnd, batches, project, composition, count, event, norm, centry)
+            centry.checked_for = project.updated_at
             texts.add(f"descript:{project.id}:{composition.id}", comp_text)
         entry.updated_at = project.updated_at
         entry.seen_at = self._iso_now()
@@ -1038,6 +1163,9 @@ class DescriptSyncer:
             except Exception as exc:
                 logger.exception("descript sync: could not submit %s", batch.relative)
                 rnd.errors.append(f"could not submit {batch.relative}: {exc}")
+                for centry in batch.entries:  # RETRY_STATES: looked at again next round
+                    centry.state = STATE_FAILED
+                    centry.reason = f"could not queue the job: {exc}"
                 continue
             for centry in batch.entries:
                 centry.job_id = job.id
@@ -1143,6 +1271,7 @@ class DescriptSyncer:
             "last_full": self.manifest.last_full,
             "last_error": self.manifest.last_error,
             "next_sync": self.next_sync,
+            "rate_limit": self.rate_limit_snapshot(),
             "progress": dict(self.progress) if self.progress is not None else None,
             "last_round": self.manifest.last_round,
             "poll_minutes": self.settings.descript_poll_minutes,

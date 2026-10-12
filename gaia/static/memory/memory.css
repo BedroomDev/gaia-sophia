@@ -181,6 +181,7 @@ progress { flex: 1; min-width: 140px; height: 8px; accent-color: var(--listen); 
 .progress-phase { color: var(--ink); font-weight: 600; overflow-wrap: anywhere; }
 .progress-counts { flex-basis: 100%; color: var(--ink-faint); font-size: 0.82rem; }
 #descript-next { margin: 0; }
+#descript-rate.is-limited { color: var(--think); }
 #descript-last-round .err { color: var(--danger); }
 #descript-last-round a { color: var(--ink-dim); margin-left: 6px; }
 

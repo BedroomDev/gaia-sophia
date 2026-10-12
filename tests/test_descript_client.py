@@ -200,15 +200,65 @@ async def test_429_carries_retry_after() -> None:
 
     assert caught.value.retry_after_s == 7.0
     assert caught.value.status == 429
+    assert caught.value.retry_after_given is True
+
+
+async def test_429_carries_the_rate_headers() -> None:
+    script = Script(
+        httpx.Response(
+            429,
+            headers={
+                "Retry-After": "39",
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Consumed": "1000",
+            },
+        )
+    )
+    client = script.client()
+
+    with pytest.raises(DescriptRateLimited) as caught:
+        await client.status()
+
+    assert caught.value.retry_after_s == 39.0
+    assert caught.value.remaining == 0
+    assert caught.value.consumed == 1000
+    assert client.last_rate_info is not None
+    assert client.last_rate_info["remaining"] == 0
+    assert client.last_rate_info["consumed"] == 1000
+    assert client.last_rate_info["seen_at"]
 
 
 async def test_429_without_header_waits_the_default() -> None:
     script = Script(httpx.Response(429))
+    client = script.client()
+
+    with pytest.raises(DescriptRateLimited) as caught:
+        await client.status()
+
+    assert caught.value.retry_after_s == DEFAULT_RETRY_AFTER_S == 30.0
+    assert caught.value.retry_after_given is False
+    assert caught.value.remaining is None and caught.value.consumed is None
+    assert client.last_rate_info is None
+
+
+async def test_429_with_retry_after_zero_waits_the_default() -> None:
+    script = Script(httpx.Response(429, headers={"Retry-After": "0"}))
 
     with pytest.raises(DescriptRateLimited) as caught:
         await script.client().status()
 
-    assert caught.value.retry_after_s == DEFAULT_RETRY_AFTER_S == 60.0
+    assert caught.value.retry_after_s == DEFAULT_RETRY_AFTER_S
+    assert caught.value.retry_after_given is False
+
+
+async def test_429_with_a_date_retry_after_waits_the_default() -> None:
+    script = Script(httpx.Response(429, headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}))
+
+    with pytest.raises(DescriptRateLimited) as caught:
+        await script.client().status()
+
+    assert caught.value.retry_after_s == DEFAULT_RETRY_AFTER_S
+    assert caught.value.retry_after_given is False
 
 
 async def test_500_message_lands_in_the_error() -> None:

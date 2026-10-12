@@ -6,6 +6,7 @@ const JOBS_URL = '/memory/jobs';
 const SESSIONS_URL = '/memory/sessions';
 const DESCRIPT_URL = '/memory/descript';
 const FOLDERS_URL = '/memory/descript/folders';
+const RATE_LIMIT_PER_HOUR = 1000;
 const POLL_ACTIVE_MS = 3000;
 const POLL_IDLE_MS = 30000;
 const MIB = 1024 * 1024;
@@ -41,6 +42,7 @@ const descriptPhase = $('descript-phase');
 const descriptCounts = $('descript-counts');
 const descriptLastRound = $('descript-last-round');
 const descriptNext = $('descript-next');
+const descriptRate = $('descript-rate');
 
 let status = null;
 let files = [];
@@ -53,6 +55,7 @@ let descriptPollTimer = null;
 let descriptNextSync = '';
 let descriptPollMinutes = 0;
 let lastDescriptPollAt = 0;
+let descriptRateLimit = null;
 let jobStates = new Map();
 let pollTimer = null;
 
@@ -474,7 +477,8 @@ function renderProgress(d) {
   descriptPhase.textContent = phaseText(p);
   descriptCounts.textContent =
     `${p.exported ?? 0} of ${p.max ?? 0} exported this round · seen ${p.seen ?? 0} · unchanged ${p.unchanged ?? 0} · ` +
-    `skipped ${p.skipped ?? 0} · duplicates ${p.duplicates ?? 0} · errors ${p.errors ?? 0}`;
+    `skipped ${p.skipped ?? 0} · duplicates ${p.duplicates ?? 0} · errors ${p.errors ?? 0} · ` +
+    `${p.calls ?? 0} calls (limit ${RATE_LIMIT_PER_HOUR}/h)`;
 }
 
 function renderLastRound(r) {
@@ -497,8 +501,45 @@ function renderLastRound(r) {
   }
 }
 
+function mmss(ms) {
+  const m = Math.floor(ms / 60000);
+  const s = Math.floor((ms % 60000) / 1000);
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function rateLimited() {
+  return Boolean(descriptRateLimit && descriptRateLimit.limited);
+}
+
+// The rate line: while Descript makes her wait, the countdown to the retry
+// (it replaces "next look in"); otherwise only the calls of the last hour.
+function renderRate() {
+  const r = descriptRateLimit;
+  const limit = (r && r.limit_per_hour) || RATE_LIMIT_PER_HOUR;
+  const parts = [];
+  if (rateLimited()) {
+    const ms = r.retry_at ? Date.parse(r.retry_at) - Date.now() : NaN;
+    if (!Number.isNaN(ms) && ms <= 0 && Date.now() - lastDescriptPollAt >= POLL_ACTIVE_MS) loadDescript();
+    parts.push(
+      Number.isNaN(ms) || ms <= 0
+        ? 'Descript asked us to slow down · retrying any moment'
+        : `Descript asked us to slow down · retrying in ${mmss(ms)}`,
+    );
+    if (r.consumed != null && r.remaining != null) {
+      parts.push(`${r.consumed} used, ${r.remaining} left of ${limit} this hour`);
+    } else if (r.remaining != null) {
+      parts.push(`${r.remaining} left of ${limit} this hour`);
+    }
+  }
+  if (r && r.calls_last_hour > 0) parts.push(`${r.calls_last_hour} calls in the last hour (limit ${limit})`);
+  descriptRate.hidden = parts.length === 0;
+  descriptRate.classList.toggle('is-limited', rateLimited());
+  descriptRate.textContent = parts.join(' · ');
+}
+
 function renderCountdown() {
-  if (lastDescriptState === 'syncing' || !(descriptPollMinutes > 0)) {
+  renderRate();
+  if (lastDescriptState === 'syncing' || rateLimited() || !(descriptPollMinutes > 0)) {
     descriptNext.textContent = '';
     return;
   }
@@ -512,9 +553,7 @@ function renderCountdown() {
   } else if (ms <= 0) {
     descriptNext.textContent = 'next look any moment';
   } else {
-    const m = Math.floor(ms / 60000);
-    const s = Math.floor((ms % 60000) / 1000);
-    descriptNext.textContent = `next look in ${m}:${String(s).padStart(2, '0')}`;
+    descriptNext.textContent = `next look in ${mmss(ms)}`;
   }
 }
 
@@ -529,6 +568,8 @@ async function loadDescript() {
       descriptFolders.hidden = true;
       descriptProgress.hidden = true;
       descriptLastRound.hidden = true;
+      descriptRateLimit = null;
+      descriptRate.hidden = true;
       descriptNext.textContent = '';
       descriptEntries.replaceChildren();
       return;
@@ -544,6 +585,7 @@ async function loadDescript() {
     lastDescriptState = d.state;
     descriptNextSync = d.next_sync || '';
     descriptPollMinutes = Number(d.poll_minutes) || 0;
+    descriptRateLimit = d.rate_limit || null;
     renderProgress(d);
     renderLastRound(d.last_round);
     renderCountdown();

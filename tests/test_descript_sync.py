@@ -12,8 +12,10 @@ from typing import Any
 import pytest
 import yaml
 
+from gaia.api.memory import NOT_CONFIGURED_SNAPSHOT
 from gaia.config import Settings
 from gaia.descript.client import (
+    DEFAULT_RETRY_AFTER_S,
     Composition,
     DescriptAuthError,
     DescriptError,
@@ -23,6 +25,7 @@ from gaia.descript.client import (
     ProjectDetail,
 )
 from gaia.descript.sync import (
+    DESCRIPT_LIMIT_PER_HOUR,
     MANIFEST_FILE,
     RATE_LIMITED_WAITING,
     STATE_DUPLICATE,
@@ -580,7 +583,7 @@ async def test_rate_limited_waits(settings: Settings) -> None:
     rnd = await syncer.sync(full=True)
     assert rnd is not None and syncer.state == SYNC_ERROR
     assert "rate limited" in syncer.manifest.last_error
-    assert "60 s" in syncer.manifest.last_error  # never less than a minute
+    assert "retrying in 5 s" in syncer.manifest.last_error  # exactly Retry-After, no floor
     client.calls.clear()
     client.fail = None
     rnd = await syncer.sync()
@@ -705,6 +708,7 @@ async def test_snapshot_shape(settings: Settings) -> None:
         "last_full",
         "last_error",
         "next_sync",
+        "rate_limit",
         "progress",
         "last_round",
         "poll_minutes",
@@ -717,6 +721,8 @@ async def test_snapshot_shape(settings: Settings) -> None:
         "entries",
     }
     assert snap["configured"] is True and snap["state"] == SYNC_IDLE and snap["running"] is False
+    assert set(snap["rate_limit"]) == set(NOT_CONFIGURED_SNAPSHOT["rate_limit"])
+    assert snap["rate_limit"]["limited"] is False
     assert snap["drive"] == "Fake Drive"
     assert snap["last_sync"] == "2026-03-10T12:00:00+00:00"
     assert snap["folders"] == FOLDERS
@@ -1238,22 +1244,36 @@ async def test_pacer_spaces_the_calls(settings: Settings, monkeypatch: pytest.Mo
     assert len(slept) == 1 and rnd.calls == 3
 
 
-async def test_repeated_rate_limits_double_the_wait(settings: Settings) -> None:
+async def test_repeated_rate_limits_double_the_wait(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr("gaia.descript.sync.time.monotonic", lambda: clock[0])
     syncer, client, _ = make(settings, [project("p1", "A")], {})
     client.fail = DescriptRateLimited("slow down", status=429, retry_after_s=5)
     await syncer.sync(full=True)
-    assert "60 s" in syncer.manifest.last_error
-    first = syncer._retry_not_before - time.monotonic()
-    syncer._retry_not_before = 0.0
+    assert "retrying in 5 s" in syncer.manifest.last_error
+    assert syncer._retry_not_before - clock[0] == pytest.approx(5)
+    # limited again within the window: doubled
+    clock[0] += 6
     await syncer.sync(full=True)
-    assert "120 s" in syncer.manifest.last_error
-    second = syncer._retry_not_before - time.monotonic()
-    assert second == pytest.approx(2 * first, abs=1.0)
-    syncer._retry_not_before = 0.0
+    assert "retrying in 10 s" in syncer.manifest.last_error
+    assert syncer._retry_not_before - clock[0] == pytest.approx(10)
+    # a 429 long after the last one, with a header: exactly Retry-After again
+    clock[0] += 600
+    await syncer.sync(full=True)
+    assert "retrying in 5 s" in syncer.manifest.last_error
+    assert syncer._rate_limit_strikes == 1
+    clock[0] += 600
     client.fail = None
     await syncer.sync(full=True)
     assert syncer._rate_limit_strikes == 0
-    assert [syncer._rate_limit_wait(None) for _ in range(6)] == [60, 120, 240, 480, 960, 960]
+    # without a header every 429 doubles, whenever it comes
+    waits = []
+    for _ in range(6):
+        clock[0] += 600
+        waits.append(syncer._rate_limit_wait(None))
+    assert waits == [30, 60, 120, 240, 480, 480]
 
 
 async def test_last_round_counts_the_calls(settings: Settings) -> None:
@@ -1269,8 +1289,9 @@ async def test_refresh_folders_backs_off_on_a_rate_limit(settings: Settings) -> 
     client.fail = DescriptRateLimited("slow down", status=429, retry_after_s=5)
     with pytest.raises(DescriptRateLimited):
         await syncer.refresh_folders()
-    assert "60 s" in syncer.manifest.last_error
-    assert syncer._retry_not_before - time.monotonic() > 55
+    assert "retrying in 5 s" in syncer.manifest.last_error
+    assert 4 < syncer._retry_not_before - time.monotonic() <= 5
+    assert syncer.snapshot()["rate_limit"]["limited"] is True
     client.fail = None
     client.calls.clear()
     with pytest.raises(DescriptRateLimited, match="rate limited"):
@@ -1314,3 +1335,265 @@ async def test_the_real_client_is_paced_per_request(settings: Settings) -> None:
     assert rnd is not None and rnd.calls == 3  # status and two listing pages
     assert client.before_request is not None
     await http.aclose()
+
+
+async def test_a_rate_limit_waits_exactly_retry_after_and_shows(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [500.0]
+    monkeypatch.setattr("gaia.descript.sync.time.monotonic", lambda: clock[0])
+    syncer = DescriptSyncer(
+        settings,
+        FakeDescriptClient([project("p1", "A")], {}),
+        FakePipeline(),
+        now=lambda: datetime(2026, 3, 1, 10, 0, tzinfo=UTC),
+    )
+    syncer.client.fail = DescriptRateLimited(
+        "slow down", status=429, retry_after_s=14, remaining=0, consumed=1000
+    )
+    await syncer.sync(full=True)
+    assert syncer._retry_not_before - clock[0] == pytest.approx(14)  # no 60 s floor
+    rate = syncer.snapshot()["rate_limit"]
+    assert rate["limited"] is True
+    assert rate["retry_at"] == "2026-03-01T10:00:14+00:00"
+    assert rate["limited_at"] == "2026-03-01T10:00:00+00:00"
+    assert rate["retry_after_s"] == 14 and rate["strikes"] == 1
+    assert rate["remaining"] == 0 and rate["consumed"] == 1000
+    assert rate["limit_per_hour"] == DESCRIPT_LIMIT_PER_HOUR == 1000
+    assert rate["calls_last_hour"] == 0  # the fake fails at status, before a paced call
+    assert syncer.next_sync == rate["retry_at"]
+    assert syncer.manifest.last_error == (
+        "rate limited by Descript — retrying in 14 s, 0 of 1000 requests left this hour"
+    )
+    clock[0] += 14.5
+    assert syncer.snapshot()["rate_limit"]["limited"] is False
+    assert syncer.snapshot()["rate_limit"]["retry_at"] == ""
+
+
+async def test_a_429_without_header_doubles_from_the_default(settings: Settings) -> None:
+    syncer, client, _ = make(settings, [project("p1", "A")], {})
+    client.fail = DescriptRateLimited(
+        "slow down", status=429, retry_after_s=DEFAULT_RETRY_AFTER_S, retry_after_given=False
+    )
+    await syncer.sync(full=True)
+    assert "retrying in 30 s" in syncer.manifest.last_error
+    syncer._retry_not_before = 0.0
+    syncer._limited_mono = -1e9  # long ago: only the missing header doubles
+    await syncer.sync(full=True)
+    assert "retrying in 60 s" in syncer.manifest.last_error
+
+
+class FirstExportLimitedClient(FakeDescriptClient):
+    """The first ``export_transcript`` answers 429, every later one works."""
+
+    def __init__(self, *args: Any, retry_after_s: float = 0.2, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.limited_once = False
+        self.retry_after_s = retry_after_s
+
+    async def export_transcript(
+        self, project_id: str, composition_id: str | None = None, **kwargs: Any
+    ) -> str:
+        if not self.limited_once:
+            self.limited_once = True
+            self.calls.append(("export_transcript", {"composition_id": composition_id}))
+            raise DescriptRateLimited("slow down", status=429, retry_after_s=self.retry_after_s)
+        return await super().export_transcript(project_id, composition_id, **kwargs)
+
+
+async def test_the_loop_goes_on_by_itself_after_a_rate_limit(settings: Settings) -> None:
+    client = FirstExportLimitedClient(
+        [project("p1", "A")], {("p1", None): transcript(sentences(10))}
+    )
+    syncer = DescriptSyncer(settings, client, FakePipeline())
+    syncer.initial_delay_s = 0
+    await syncer.start()
+    try:
+        assert syncer.request_sync(full=True) is True
+        deadline = time.monotonic() + 5
+        while not syncer._rate_limit["limited"] and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert syncer._rate_limit["limited"] is True
+        assert syncer.next_sync == syncer._rate_limit["retry_at"]
+        centry = syncer.manifest.projects["p1"].compositions["p1-c"]
+        assert centry.job_id == ""  # not exported yet
+        deadline = time.monotonic() + 2.0  # 0.2 s wait + 1 s slack, no request_sync
+        while time.monotonic() < deadline:
+            if centry.job_id and not syncer.running:
+                break
+            await asyncio.sleep(0.02)
+    finally:
+        await syncer.stop()
+    assert centry.state == STATE_QUEUED and centry.job_id
+    assert syncer._rate_limit["limited"] is False
+
+
+async def test_a_resumed_round_exports_only_what_is_left(settings: Settings) -> None:
+    comps = [
+        Composition(id="c1", name="One", duration=300.0),
+        Composition(id="c2", name="Two", duration=200.0),
+        Composition(id="c3", name="Three", duration=100.0),
+    ]
+    texts = {("p1", c.id): transcript(sentences(10, tag=c.id)) for c in comps}
+
+    class SecondExportLimited(FakeDescriptClient):
+        exports = 0
+
+        async def export_transcript(
+            self, project_id: str, composition_id: str | None = None, **kwargs: Any
+        ) -> str:
+            self.exports += 1
+            if self.exports == 2:
+                self.calls.append(("export_transcript", {"composition_id": composition_id}))
+                raise DescriptRateLimited("slow down", status=429, retry_after_s=0)
+            return await super().export_transcript(project_id, composition_id, **kwargs)
+
+    client = SecondExportLimited([project("p1", "Cork", comps=comps)], texts)
+    syncer = DescriptSyncer(settings, client, FakePipeline())
+    await syncer.sync(full=True)
+    exported = [kw["composition_id"] for kw in calls(client, "export_transcript")]
+    assert exported == ["c1", "c2"]
+    assert syncer.manifest.projects["p1"].compositions["c1"].checked_for
+    client.calls.clear()
+    syncer._retry_not_before = 0.0
+    rnd = await syncer.sync()
+    assert rnd is not None and not rnd.errors
+    exported = [kw["composition_id"] for kw in calls(client, "export_transcript")]
+    assert exported == ["c2", "c3"]
+    assert rnd.unchanged == 1
+    states = {cid: c.state for cid, c in syncer.manifest.projects["p1"].compositions.items()}
+    assert states == {"c1": STATE_QUEUED, "c2": STATE_QUEUED, "c3": STATE_QUEUED}
+
+
+async def test_calls_last_hour_forgets_old_calls(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr("gaia.descript.sync.time.monotonic", lambda: clock[0])
+    syncer, _, _ = make(settings, [], {})
+    await syncer._pace()
+    clock[0] += 1800
+    await syncer._pace()
+    assert syncer.calls_last_hour() == 2
+    clock[0] += 1801
+    assert syncer.calls_last_hour() == 1
+    assert syncer.snapshot()["rate_limit"]["calls_last_hour"] == 1
+    assert syncer.snapshot()["rate_limit"]["interval_s"] == 0.0
+
+
+def _three_compositions() -> tuple[list[Composition], dict[tuple[str, str | None], str]]:
+    comps = [
+        Composition(id="c1", name="One", duration=300.0),
+        Composition(id="c2", name="Two", duration=200.0),
+        Composition(id="c3", name="Three", duration=100.0),
+    ]
+    return comps, {("p1", c.id): transcript(sentences(10, tag=c.id)) for c in comps}
+
+
+class NthExportFails(FakeDescriptClient):
+    """The ``nth`` ``export_transcript`` raises ``error``; every other one works."""
+
+    def __init__(self, *args: Any, nth: int, error: Exception, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.nth, self.error, self.exports = nth, error, 0
+
+    async def export_transcript(
+        self, project_id: str, composition_id: str | None = None, **kwargs: Any
+    ) -> str:
+        self.exports += 1
+        if self.exports == self.nth:
+            self.calls.append(("export_transcript", {"composition_id": composition_id}))
+            raise self.error
+        return await super().export_transcript(project_id, composition_id, **kwargs)
+
+
+def _exported(client: FakeDescriptClient) -> list[str | None]:
+    return [kw["composition_id"] for kw in calls(client, "export_transcript")]
+
+
+async def test_a_changed_project_after_an_abort_is_exported_again(settings: Settings) -> None:
+    comps, texts = _three_compositions()
+    limited = DescriptRateLimited("slow down", status=429, retry_after_s=0)
+    client = NthExportFails([project("p1", "Cork", comps=comps)], texts, nth=2, error=limited)
+    syncer = DescriptSyncer(settings, client, FakePipeline())
+    await syncer.sync(full=True)
+    assert _exported(client) == ["c1", "c2"]
+    client.projects = [project("p1", "Cork", comps=comps, updated="2026-03-02T10:00:00Z")]
+    client.calls.clear()
+    syncer._retry_not_before = 0.0
+    await syncer.sync()
+    assert _exported(client) == ["c1", "c2", "c3"]
+
+
+async def test_a_failed_entry_is_exported_despite_checked_for(settings: Settings) -> None:
+    comps, texts = _three_compositions()
+    syncer, client, _ = make(settings, [project("p1", "Cork", comps=comps)], texts)
+    await syncer.sync(full=True)
+    c1 = syncer.manifest.projects["p1"].compositions["c1"]
+    assert c1.checked_for == "2026-03-01T10:00:00Z"
+    c1.state = STATE_FAILED
+    client.calls.clear()
+    await syncer.sync()
+    assert _exported(client) == ["c1"]  # c2 and c3 stay checked for this version
+
+
+async def test_a_failed_export_leaves_checked_for_empty(settings: Settings) -> None:
+    comps, texts = _three_compositions()
+    boom = DescriptError("POST /export/transcript answered 500: boom", status=500)
+    client = NthExportFails([project("p1", "Cork", comps=comps)], texts, nth=2, error=boom)
+    syncer = DescriptSyncer(settings, client, FakePipeline())
+    await syncer.sync(full=True)
+    entries = syncer.manifest.projects["p1"].compositions
+    assert entries["c2"].state == STATE_ERROR and entries["c2"].checked_for == ""
+    assert entries["c1"].checked_for and entries["c3"].checked_for
+
+
+async def test_an_unknown_updated_at_never_skips(settings: Settings) -> None:
+    comps, texts = _three_compositions()
+    syncer, client, _ = make(settings, [project("p1", "Cork", comps=comps, updated="")], texts)
+    # an interrupted earlier look: the project not finished, its entries without a version
+    entry = ProjectEntry(project_id="p1", name="Cork", updated_at="older")
+    for comp in comps:
+        entry.compositions[comp.id] = CompositionEntry(composition_id=comp.id, checked_for="")
+    syncer.manifest.projects["p1"] = entry
+    await syncer.sync(full=True)
+    assert _exported(client) == ["c1", "c2", "c3"]
+
+
+async def test_a_failed_submit_marks_the_compositions_failed(settings: Settings) -> None:
+    syncer, _, pipe = make(
+        settings, [project("p1", "A")], {("p1", None): transcript(sentences(10))}
+    )
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("pipeline gone")
+
+    pipe.submit = broken  # type: ignore[method-assign]
+    rnd = await syncer.sync(full=True)
+    assert rnd is not None and any("could not submit" in e for e in rnd.errors)
+    centry = syncer.manifest.projects["p1"].compositions["p1-c"]
+    assert centry.state == STATE_FAILED
+    assert centry.reason == "could not queue the job: pipeline gone"
+
+
+async def test_a_rate_limited_folder_refresh_only_retimes_the_loop(settings: Settings) -> None:
+    syncer, client, _ = make(
+        settings, [project("p1", "A")], {("p1", None): transcript(sentences(10))}
+    )
+    syncer.initial_delay_s = 0
+    await syncer.start()
+    try:
+        await asyncio.sleep(0.05)
+        client.fail = DescriptRateLimited("slow down", status=429, retry_after_s=0.3)
+        with pytest.raises(DescriptRateLimited):
+            await syncer.refresh_folders()
+        client.fail = None
+        assert syncer.next_sync == syncer._rate_limit["retry_at"]
+        await asyncio.sleep(0.2)
+        assert calls(client, "status") == []  # woken only to recompute its wait
+        deadline = time.monotonic() + 3
+        while not calls(client, "status") and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert len(calls(client, "status")) == 1  # the round after the wait
+    finally:
+        await syncer.stop()

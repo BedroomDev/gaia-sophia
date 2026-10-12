@@ -200,8 +200,10 @@ class Settings(BaseSettings):
     descript_min_words: int = 20
     #: Compositions handed to the pipeline per sync round.
     descript_max_per_sync: int = 10
-    #: Pause between two Descript API calls; keeps the drive from rate-limiting her.
-    descript_min_call_interval_s: float = 1.5
+    #: Pause between two Descript API calls, in seconds.  1000 requests per hour
+    #: = one every 3.6 s; 4 s keeps her under it (Descript enforces the hour as a
+    #: sliding window: ~16 calls inside one minute already hit the limit).
+    descript_min_call_interval_s: float = 4.0
     #: Shingle containment at or above which a transcript counts as a duplicate
     #: of an existing session.
     descript_duplicate_threshold: float = 0.8

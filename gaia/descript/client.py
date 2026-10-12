@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -32,8 +33,12 @@ PATH_EXPORT_TRANSCRIPT = "/export/transcript"
 PAGE_SIZE = 100
 #: A stop for a cursor that never ends.
 MAX_PAGES = 100
-#: How long to wait after a 429 that names no ``Retry-After``.
-DEFAULT_RETRY_AFTER_S = 60.0
+#: How long to wait after a 429 that names no ``Retry-After`` (seconds).
+DEFAULT_RETRY_AFTER_S = 30.0
+#: Rate headers Descript sends on a 429 (none on a 200, as observed).
+HEADER_RETRY_AFTER = "Retry-After"
+HEADER_REMAINING = "X-RateLimit-Remaining"
+HEADER_CONSUMED = "X-RateLimit-Consumed"
 
 ACCEPT_JSON = "application/json"
 ACCEPT_TEXT = "text/markdown, text/plain, */*"
@@ -95,14 +100,54 @@ class DescriptAuthError(DescriptError):
 
 
 class DescriptRateLimited(DescriptError):
-    """Too many requests (429); ``retry_after_s`` says how long to wait."""
+    """Too many requests (429); ``retry_after_s`` says how long to wait.
+
+    ``remaining`` / ``consumed`` are Descript's ``X-RateLimit-*`` counts when it
+    sent them.  ``retry_after_given`` is ``False`` when ``retry_after_s`` is only
+    :data:`DEFAULT_RETRY_AFTER_S` because the answer named no ``Retry-After``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        retry_after_s: float | None = None,
+        remaining: int | None = None,
+        consumed: int | None = None,
+        retry_after_given: bool | None = None,
+    ) -> None:
+        super().__init__(message, status=status, retry_after_s=retry_after_s)
+        self.remaining = remaining
+        self.consumed = consumed
+        self.retry_after_given = (
+            retry_after_s is not None if retry_after_given is None else retry_after_given
+        )
 
 
-def _retry_after(response: httpx.Response) -> float:
+def _retry_after_header(response: httpx.Response) -> float | None:
+    """``Retry-After`` in seconds; ``None`` if missing, zero or in the HTTP-date form.
+
+    ``0`` is treated like a missing header (conservative: wait the default).
+    """
+    value = response.headers.get(HEADER_RETRY_AFTER)
+    if value is None:
+        return None
     try:
-        return float(response.headers["Retry-After"])
-    except (KeyError, ValueError):
-        return DEFAULT_RETRY_AFTER_S
+        seconds = float(value.strip())
+    except ValueError:
+        return None
+    return seconds if seconds > 0 else None
+
+
+def _header_int(response: httpx.Response, name: str) -> int | None:
+    value = response.headers.get(name)
+    if value is None:
+        return None
+    try:
+        return int(float(value.strip()))
+    except ValueError:
+        return None
 
 
 def _error_message(response: httpx.Response) -> str:
@@ -133,12 +178,26 @@ class DescriptClient:
         self._api_key = api_key
         self._timeout = httpx.Timeout(timeout_s, connect=10.0)
         self._client = client if client is not None else httpx.AsyncClient(timeout=self._timeout)
+        #: The last ``X-RateLimit-*`` counts seen on any answer (``remaining``,
+        #: ``consumed``, ``seen_at``); ``None`` until Descript sends them.
+        self.last_rate_info: dict[str, Any] | None = None
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
     def _headers(self, accept: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._api_key}", "Accept": accept}
+
+    def _note_rate_headers(self, response: httpx.Response) -> None:
+        remaining = _header_int(response, HEADER_REMAINING)
+        consumed = _header_int(response, HEADER_CONSUMED)
+        if remaining is None and consumed is None:
+            return
+        self.last_rate_info = {
+            "remaining": remaining,
+            "consumed": consumed,
+            "seen_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        }
 
     async def _request(
         self,
@@ -160,6 +219,7 @@ class DescriptClient:
                 headers=self._headers(accept),
                 timeout=self._timeout,
             )
+            self._note_rate_headers(response)
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
@@ -168,10 +228,14 @@ class DescriptClient:
                     f"{method} {path} was refused ({status})", status=status
                 ) from exc
             if status == 429:
+                retry_after = _retry_after_header(exc.response)
                 raise DescriptRateLimited(
                     f"{method} {path} is rate limited",
                     status=status,
-                    retry_after_s=_retry_after(exc.response),
+                    retry_after_s=DEFAULT_RETRY_AFTER_S if retry_after is None else retry_after,
+                    remaining=_header_int(exc.response, HEADER_REMAINING),
+                    consumed=_header_int(exc.response, HEADER_CONSUMED),
+                    retry_after_given=retry_after is not None,
                 ) from exc
             message = _error_message(exc.response)
             raise DescriptError(
