@@ -75,6 +75,16 @@
         <button type="button" id="descript-sync" class="small" hidden>Sync now</button>
       </div>
       <p id="descript-message" class="message" aria-live="polite"></p>
+      <details id="descript-folders" hidden>
+        <summary>Folders</summary>
+        <p id="descript-folders-hint" class="hint" hidden></p>
+        <ul id="descript-folder-tree"></ul>
+        <div class="actions">
+          <button type="button" id="descript-folders-save" class="small primary">Save selection</button>
+          <button type="button" id="descript-folders-refresh" class="small">Refresh folders</button>
+          <span id="descript-folders-when" class="hint"></span>
+        </div>
+      </details>
       <ul id="descript-entries"></ul>
     </section>
 

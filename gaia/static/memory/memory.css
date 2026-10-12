@@ -184,6 +184,18 @@ progress { flex: 1; min-width: 140px; height: 8px; accent-color: var(--listen); 
 .entry[data-state="failed"] .badge,
 .entry[data-state="error"] .badge { color: var(--danger); border-color: var(--danger); }
 
+#descript-folders { margin-top: 12px; }
+#descript-folders summary { cursor: pointer; color: var(--ink-dim); font-size: 0.9rem; }
+#descript-folders .actions { margin-top: 10px; }
+#descript-folder-tree { list-style: none; margin: 8px 0 0; padding: 0; font-size: 0.88rem; }
+#descript-folder-tree:empty::after { content: "No folders known yet — refresh."; color: var(--ink-faint); font-size: 0.9rem; }
+.folder-row { display: flex; align-items: center; gap: 8px; padding: 3px 0 3px calc(var(--depth, 0) * 18px); border-bottom: 1px solid var(--edge); }
+.folder-row label { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; cursor: pointer; }
+.folder-row input { accent-color: var(--listen); }
+.folder-name { overflow-wrap: anywhere; }
+.folder-row.is-inherited .folder-name { color: var(--ink-faint); }
+.folder-counts { margin-left: auto; color: var(--ink-faint); font-size: 0.8rem; white-space: nowrap; }
+
 .job-warning { margin: 6px 0 0; color: var(--warn, #e0b341); font-size: 0.88rem; }
 .job-files .dup { color: var(--ink-faint); }
 
@@ -206,6 +218,8 @@ footer a { color: var(--ink-faint); }
   .field, .field.wide { grid-column: auto; width: 100%; }
   .panel { padding: 14px; }
   .badge { margin-left: 0; }
+  .folder-row { flex-wrap: wrap; }
+  .folder-counts { margin-left: 0; white-space: normal; }
 }
 
 @media (prefers-reduced-motion: reduce) {

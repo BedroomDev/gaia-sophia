@@ -5,6 +5,7 @@ const UPLOAD_URL = '/memory/upload';
 const JOBS_URL = '/memory/jobs';
 const SESSIONS_URL = '/memory/sessions';
 const DESCRIPT_URL = '/memory/descript';
+const FOLDERS_URL = '/memory/descript/folders';
 const POLL_ACTIVE_MS = 3000;
 const POLL_IDLE_MS = 30000;
 const MIB = 1024 * 1024;
@@ -29,10 +30,20 @@ const descriptStatus = $('descript-status');
 const descriptSync = $('descript-sync');
 const descriptMessage = $('descript-message');
 const descriptEntries = $('descript-entries');
+const descriptFolders = $('descript-folders');
+const descriptFoldersHint = $('descript-folders-hint');
+const descriptFolderTree = $('descript-folder-tree');
+const descriptFoldersSave = $('descript-folders-save');
+const descriptFoldersRefresh = $('descript-folders-refresh');
+const descriptFoldersWhen = $('descript-folders-when');
 
 let status = null;
 let files = [];
 let uploading = false;
+let folderRows = [];
+let folderSelection = new Set();
+let foldersLoaded = false;
+let lastDescriptState = '';
 let jobStates = new Map();
 let pollTimer = null;
 
@@ -442,13 +453,19 @@ async function loadDescript() {
     if (!d.configured) {
       descriptStatus.textContent = 'Descript: not configured (set GAIA_DESCRIPT_API_KEY on the server).';
       descriptSync.hidden = true;
+      descriptFolders.hidden = true;
       descriptEntries.replaceChildren();
       return;
     }
+    descriptFolders.hidden = false;
     const c = d.counts || {};
     descriptStatus.textContent =
       `Descript: connected to ${d.drive} · ${d.state} · last sync ${formatWhen(d.last_sync) || 'never'} · ` +
-      `${c.synced ?? 0} compositions in her memory, ${c.queued ?? 0} on their way, ${c.duplicate ?? 0} duplicates skipped`;
+      `${c.synced ?? 0} compositions in her memory, ${c.queued ?? 0} on their way, ${c.duplicate ?? 0} duplicates skipped` +
+      (d.waiting ? ' · waiting for a folder selection' : '');
+    if (d.selection_made === false && !descriptFolders.open) descriptFolders.open = true;
+    if (lastDescriptState === 'syncing' && d.state !== 'syncing' && descriptFolders.open) loadFolders();
+    lastDescriptState = d.state;
     descriptSync.hidden = false;
     descriptSync.disabled = d.state === 'syncing';
     if (d.last_error) setDescriptMessage(d.last_error, true);
@@ -477,6 +494,124 @@ descriptSync.addEventListener('click', async () => {
     setDescriptMessage(err.message, true);
   }
   descriptSync.disabled = false;
+});
+
+/* ---------- descript folders ---------- */
+
+function ancestorsOf(path) {
+  if (!path) return [];
+  const parts = path.split('/');
+  const out = [''];
+  for (let i = 1; i < parts.length; i += 1) out.push(parts.slice(0, i).join('/'));
+  return out;
+}
+
+function isInherited(path) {
+  return ancestorsOf(path).some((a) => folderSelection.has(a));
+}
+
+function folderCountsText(row) {
+  const c = row.counts || {};
+  const parts = [`${row.projects} projects`];
+  if (c.synced > 0) parts.push(`${c.synced} in her memory`);
+  if (c.queued > 0) parts.push(`${c.queued} on their way`);
+  if (c.skipped > 0) parts.push(`${c.skipped} skipped`);
+  if (c.duplicate > 0) parts.push(`${c.duplicate} duplicates`);
+  const failed = (c.failed || 0) + (c.error || 0);
+  if (failed > 0) parts.push(`${failed} failed`);
+  if (row.pending > 0) parts.push(`${row.pending} to go`);
+  return parts.join(' \u00b7 ');
+}
+
+function renderFolderTree() {
+  descriptFolderTree.replaceChildren(...folderRows.map((row) => {
+    const inherited = isInherited(row.path);
+    const li = el('li', null, 'folder-row');
+    li.style.setProperty('--depth', row.depth);
+    li.classList.toggle('is-inherited', inherited);
+
+    const label = el('label');
+    label.title = row.path || '(drive root)';
+    const box = el('input');
+    box.type = 'checkbox';
+    box.checked = folderSelection.has(row.path) || inherited;
+    box.disabled = inherited;
+    box.dataset.path = row.path;
+    box.addEventListener('change', () => {
+      if (box.checked) folderSelection.add(row.path);
+      else folderSelection.delete(row.path);
+      renderFolderTree();
+    });
+    label.append(box, el('span', row.name, 'folder-name'));
+    li.append(label, el('span', folderCountsText(row), 'folder-counts'));
+    return li;
+  }));
+}
+
+function applyFolders(body) {
+  folderRows = body.folders || [];
+  folderSelection = new Set(body.watched || []);
+  if (body.selection_made === false) {
+    descriptFoldersHint.textContent = 'Choose the folders she should read, then save.' +
+      (body.waiting === false ? ' Until then she reads the folders from the server setting.' : '');
+    descriptFoldersHint.hidden = false;
+  } else {
+    descriptFoldersHint.hidden = true;
+  }
+  descriptFoldersWhen.textContent = `Folders as of ${formatWhen(body.refreshed_at) || 'never'}`;
+  renderFolderTree();
+  foldersLoaded = true;
+}
+
+async function loadFolders() {
+  try {
+    applyFolders(await getJson(FOLDERS_URL));
+  } catch (err) {
+    setDescriptMessage(err.message, true);
+  }
+}
+
+async function saveFolders() {
+  descriptFoldersSave.disabled = true;
+  try {
+    const res = await fetch(FOLDERS_URL, {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ watched: [...folderSelection] }),
+    });
+    if (res.status === 401) throw new Error('Your link has expired \u2014 ask for a new one.');
+    if (!res.ok) throw new Error(await descriptDetail(res, `Saving did not work (${res.status}).`));
+    applyFolders(await res.json());
+    setDescriptMessage('Saved. She reads these folders from now on \u2014 looking at the drive\u2026');
+    loadJobs();
+  } catch (err) {
+    setDescriptMessage(err.message, true);
+  } finally {
+    descriptFoldersSave.disabled = false;
+  }
+}
+
+async function refreshFolders() {
+  descriptFoldersRefresh.disabled = true;
+  try {
+    const res = await fetch(`${FOLDERS_URL}/refresh`, { method: 'POST', credentials: 'same-origin' });
+    if (res.status === 409) throw new Error('A sync is already running.');
+    if (res.status === 401) throw new Error('Your link has expired \u2014 ask for a new one.');
+    if (!res.ok) throw new Error(await descriptDetail(res, `Refresh did not work (${res.status}).`));
+    applyFolders(await res.json());
+    setDescriptMessage('Folders refreshed.');
+  } catch (err) {
+    setDescriptMessage(err.message, true);
+  } finally {
+    descriptFoldersRefresh.disabled = false;
+  }
+}
+
+descriptFoldersSave.addEventListener('click', saveFolders);
+descriptFoldersRefresh.addEventListener('click', refreshFolders);
+descriptFolders.addEventListener('toggle', () => {
+  if (descriptFolders.open && !foldersLoaded) loadFolders();
 });
 
 /* ---------- memory ---------- */

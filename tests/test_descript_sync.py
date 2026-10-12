@@ -32,11 +32,16 @@ from gaia.descript.sync import (
     STATE_SYNCED,
     SYNC_ERROR,
     SYNC_IDLE,
+    CompositionEntry,
     DescriptSyncer,
+    ProjectEntry,
+    ancestors,
     event_for,
     event_map,
     folder_list,
+    folder_tree,
     inbox_filename,
+    normalise_folders,
     render_inbox_file,
     title_for,
     watched_root,
@@ -144,6 +149,7 @@ def settings(tmp_path: Path) -> Settings:
         _env_file=None,
         descript_api_key="x",
         descript_poll_minutes=0,
+        descript_require_selection=False,
         data_dir=tmp_path / "data",
         knowledge_dir=tmp_path / "knowledge",
         embedder="hash",
@@ -190,6 +196,9 @@ def test_watched_root() -> None:
     assert watched_root("07 Full eventsX", FOLDERS) is None
     assert watched_root("", FOLDERS) is None
     assert watched_root("a/b/c", ["a", "a/b"]) == "a/b"
+    assert watched_root("", [""]) == ""
+    assert watched_root("a/b", [""]) == ""
+    assert watched_root("a/b", ["", "a"]) == "a"
 
 
 def test_event_for() -> None:
@@ -205,6 +214,8 @@ def test_event_for() -> None:
     longest = {"a": "A", "a/b": "AB"}
     assert event_for("P", "a/b/c", ["a"], longest) == "AB"
     assert event_for("Drive root", "", FOLDERS, default_map) == "Drive root"
+    assert event_for("P", "07 Full events/UP Games Cork", [""], {}) == "07 Full events"
+    assert event_for("Root", "", [""], {}) == "Root"
 
 
 def test_title_and_filename() -> None:
@@ -644,9 +655,13 @@ async def test_manifest_survives_load(settings: Settings) -> None:
         settings, [project("p1", "A")], {("p1", None): transcript(sentences(10))}
     )
     await syncer.sync(full=True)
+    await syncer.set_watched(["01 Raw", "07 Full events/"])
     again = DescriptSyncer(settings, FakeDescriptClient(), pipe)
     again.load()
     assert again.manifest == syncer.manifest
+    assert again.manifest.watched_folders == ["01 Raw", "07 Full events"]
+    assert again.manifest.folders == {FULL: 1}
+    assert again.manifest.folders_refreshed_at
     path = Path(settings.data_dir) / MANIFEST_FILE
     path.write_text("{not json", encoding="utf-8")
     again.load()
@@ -671,6 +686,9 @@ async def test_snapshot_shape(settings: Settings) -> None:
         "next_sync",
         "poll_minutes",
         "folders",
+        "selection_made",
+        "waiting",
+        "folders_refreshed_at",
         "projects",
         "counts",
         "entries",
@@ -679,6 +697,8 @@ async def test_snapshot_shape(settings: Settings) -> None:
     assert snap["drive"] == "Fake Drive"
     assert snap["last_sync"] == "2026-03-10T12:00:00+00:00"
     assert snap["folders"] == FOLDERS
+    assert snap["selection_made"] is False and snap["waiting"] is False
+    assert snap["folders_refreshed_at"] == "2026-03-10T12:00:00+00:00"
     assert snap["projects"] == 1
     assert snap["counts"] == {
         "queued": 1,
@@ -831,3 +851,192 @@ async def test_snapshot_writes_nothing(settings: Settings) -> None:
     snap = syncer.snapshot()
     assert snap["counts"]["synced"] == 1
     assert path.read_text(encoding="utf-8") == before
+
+
+# ----------------------------------------------------------------- folders
+
+
+def test_normalise_folders_and_ancestors() -> None:
+    assert normalise_folders(["/a/b/", "a/b", "", "   ", "/", "a"]) == ["", "a", "a/b"]
+    assert normalise_folders(["a/b ", "a/b /"]) == ["a/b "]  # a trailing space is part of the name
+    assert watched_root("a/b /c", ["a/b "]) == "a/b "
+    assert watched_root("a/b /c", normalise_folders(["a/b "])) == "a/b "
+    assert ancestors("a/b/c") == ["", "a", "a/b"]
+    assert ancestors("") == []
+
+
+def test_folder_tree_aggregates_over_subfolders() -> None:
+    index = {"": 1, "07 Full events/Cork": 2, "07 Full events/Cork/Day 2": 1, "08 Interviews": 1}
+    projects = {
+        "p1": ProjectEntry(
+            project_id="p1",
+            name="Cork",
+            folder_path="07 Full events/Cork",
+            compositions={
+                "a": CompositionEntry(composition_id="a", state=STATE_SYNCED),
+                "b": CompositionEntry(composition_id="b", state=STATE_DUPLICATE),
+            },
+        ),
+        "p2": ProjectEntry(
+            project_id="p2",
+            name="Day 2",
+            folder_path="07 Full events/Cork/Day 2",
+            compositions={"c": CompositionEntry(composition_id="c", state=STATE_QUEUED)},
+        ),
+    }
+    rows = folder_tree(index, projects, ["07 Full events"])
+    assert [r["path"] for r in rows] == [
+        "",
+        "07 Full events",
+        "07 Full events/Cork",
+        "07 Full events/Cork/Day 2",
+        "08 Interviews",
+    ]
+    by_path = {r["path"]: r for r in rows}
+    root = by_path[""]
+    assert set(root) == {
+        "path",
+        "name",
+        "depth",
+        "projects",
+        "seen",
+        "counts",
+        "pending",
+        "selected",
+        "inherited",
+        "watched",
+    }
+    assert (root["name"], root["depth"], root["projects"], root["seen"], root["pending"]) == (
+        "(drive root)",
+        0,
+        5,
+        2,
+        3,
+    )
+    assert root["watched"] is False
+    full = by_path["07 Full events"]
+    assert (full["name"], full["depth"], full["projects"], full["seen"], full["pending"]) == (
+        "07 Full events",
+        1,
+        3,
+        2,
+        1,
+    )
+    assert full["selected"] is True and full["inherited"] is False and full["watched"] is True
+    assert full["counts"] == {
+        "queued": 1,
+        "synced": 1,
+        "duplicate": 1,
+        "skipped": 0,
+        "failed": 0,
+        "error": 0,
+    }
+    cork = by_path["07 Full events/Cork"]
+    assert cork["inherited"] is True and cork["watched"] is True and cork["selected"] is False
+    assert cork["projects"] == 3 and cork["depth"] == 2 and cork["name"] == "Cork"
+    interviews = by_path["08 Interviews"]
+    assert interviews["watched"] is False
+    assert (interviews["projects"], interviews["seen"], interviews["pending"]) == (1, 0, 1)
+
+    projects["p3"] = ProjectEntry(project_id="p3", name="Old", folder_path="99 Gone")
+    gone = {r["path"]: r for r in folder_tree(index, projects, ["07 Full events"])}["99 Gone"]
+    assert (gone["projects"], gone["seen"], gone["pending"]) == (0, 1, 0)
+
+
+async def test_full_sync_indexes_folders(settings: Settings) -> None:
+    projects = [
+        project("p1", "Cork"),
+        project("p2", "Raw", folder="01 Raw", updated="2026-03-02T10:00:00Z"),
+    ]
+    syncer, client, _ = make(settings, projects, {("p1", None): transcript(sentences(10))})
+    await syncer.sync(full=True)
+    assert syncer.manifest.folders == {"01 Raw": 1, FULL: 1}
+    stamp = syncer.manifest.folders_refreshed_at
+    assert stamp
+    client.projects.append(project("p3", "New", folder="02 New", updated="2026-03-03T10:00:00Z"))
+    await syncer.sync()
+    assert calls(client, "list_projects")[-1]["updated_after"] is not None
+    assert syncer.manifest.folders == {"01 Raw": 1, FULL: 1}
+    assert syncer.manifest.folders_refreshed_at == stamp
+
+
+async def test_watched_selection_overrides_env(settings: Settings) -> None:
+    projects = [
+        project("p1", "Cork"),
+        project("p2", "Raw", folder="01 Raw", updated="2026-03-02T10:00:00Z"),
+    ]
+    transcripts = {
+        ("p1", None): transcript(sentences(10, "a")),
+        ("p2", None): transcript(sentences(10, "b")),
+    }
+    syncer, client, _ = make(settings, projects, transcripts)
+    assert await syncer.set_watched(["01 Raw"]) == ["01 Raw"]
+    assert syncer._full_requested is True
+    await syncer.sync(full=True)
+    assert calls(client, "get_project") == [{"project_id": "p2"}]
+    snap = syncer.snapshot()
+    assert snap["folders"] == ["01 Raw"]
+    assert snap["selection_made"] is True
+
+
+async def test_empty_selection_syncs_nothing(settings: Settings) -> None:
+    syncer, client, _ = make(
+        settings, [project("p1", "Cork")], {("p1", None): transcript(sentences(10))}
+    )
+    assert await syncer.set_watched([]) == []
+    rnd = await syncer.sync(full=True)
+    assert rnd is not None and rnd.seen == 0 and rnd.waiting is False
+    assert calls(client, "get_project") == []
+    assert syncer.manifest.folders == {FULL: 1}
+
+
+async def test_require_selection_waits_but_indexes(settings: Settings) -> None:
+    strict = settings.model_copy(update={"descript_require_selection": True})
+    syncer, client, pipe = make(
+        strict, [project("p1", "Cork")], {("p1", None): transcript(sentences(10))}
+    )
+    rnd = await syncer.sync(full=True)
+    assert rnd is not None and rnd.waiting is True and rnd.seen == 0
+    assert calls(client, "get_project") == [] and calls(client, "export_transcript") == []
+    assert pipe.submitted == []
+    assert syncer.manifest.folders == {FULL: 1}
+    assert syncer.manifest.last_sync
+    assert syncer.manifest.cursor == ""
+    assert syncer.state == SYNC_IDLE
+    assert syncer.snapshot()["waiting"] is True
+    assert syncer.folder_snapshot()["waiting"] is True
+
+    await syncer.set_watched(["07 Full events"])
+    rnd = await syncer.sync(full=True)
+    assert rnd is not None and rnd.waiting is False and rnd.queued == 1
+    assert syncer.folder_snapshot()["waiting"] is False
+
+
+async def test_refresh_folders_only_lists(settings: Settings) -> None:
+    syncer, client, _ = make(settings, [project("p1", "Cork")], {})
+    assert await syncer.refresh_folders() is True
+    assert calls(client, "list_projects")[0]["updated_after"] is None
+    assert calls(client, "status") == [] and calls(client, "export_transcript") == []
+    assert syncer.manifest.folders == {FULL: 1}
+    assert syncer.manifest.folders_refreshed_at
+
+    client.fail = DescriptError("GET /projects answered 500: boom", status=500)
+    with pytest.raises(DescriptError):
+        await syncer.refresh_folders()
+    assert "500" in syncer.manifest.last_error
+
+    client.fail = DescriptRateLimited("slow down", status=429, retry_after_s=60)
+    await syncer.sync(full=True)
+    client.fail = None
+    client.calls.clear()
+    with pytest.raises(DescriptRateLimited, match="rate limited"):
+        await syncer.refresh_folders()
+    assert client.calls == []
+
+    gated = GatedClient([project("p1", "A")], {("p1", None): transcript(sentences(10))})
+    busy = DescriptSyncer(settings, gated, FakePipeline())
+    first = asyncio.create_task(busy.sync(full=True))
+    await asyncio.wait_for(gated.entered.wait(), 5)
+    assert await busy.refresh_folders() is False
+    gated.gate.set()
+    await first

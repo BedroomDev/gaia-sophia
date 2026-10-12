@@ -20,6 +20,12 @@ memory pipeline.  What it saw and decided lives in ``data/descript_sync.json``.
   The link between the two is ``CompositionEntry.batch_dir`` / ``job_id``.
 * A session file dropped without a replacement (the new text is too short or a
   duplicate) is followed by an ingest-only job, so its chunks leave the index.
+* The watched folders are the selection saved on /memory
+  (``SyncManifest.watched_folders``); without one, ``GAIA_DESCRIPT_FOLDERS``.
+  The drive root ``""`` stands for the whole drive.
+* Every listing without ``updated_after`` rebuilds the folder index
+  (``SyncManifest.folders``).  While ``descript_require_selection`` is on and
+  no selection is saved, a round only refreshes that index and exports nothing.
 """
 
 from __future__ import annotations
@@ -36,6 +42,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import yaml
 from pydantic import BaseModel, ValidationError
@@ -96,6 +103,11 @@ SYNC_ERROR = "error"
 
 UNAUTHORIZED_ERROR = "unauthorized — check GAIA_DESCRIPT_API_KEY"
 RATE_LIMITED_WAITING = "rate limited, waiting"
+WAITING_FOR_SELECTION = "waiting for a folder selection"
+
+#: The drive root as a folder path: selecting it watches the whole drive.
+ROOT_FOLDER = ""
+ROOT_FOLDER_NAME = "(drive root)"
 
 
 # ------------------------------------------------------------------ models
@@ -148,6 +160,11 @@ class SyncManifest(BaseModel):
     last_error: str = ""
     drive_id: str = ""
     drive_name: str = ""
+    #: The folder selection from /memory; ``None`` = ``GAIA_DESCRIPT_FOLDERS``, ``[]`` = none.
+    watched_folders: list[str] | None = None
+    #: Folder path → number of projects directly in it (from the last full listing).
+    folders: dict[str, int] = {}
+    folders_refreshed_at: str = ""
     projects: dict[str, ProjectEntry] = {}
 
 
@@ -162,6 +179,7 @@ class SyncRound:
     queued: int = 0
     skipped: int = 0
     duplicates: int = 0
+    waiting: bool = False
     errors: list[str] = field(default_factory=list)
     jobs: list[str] = field(default_factory=list)
 
@@ -198,13 +216,82 @@ def event_map(value: str) -> dict[str, str]:
 
 
 def _below(folder_path: str, folder: str) -> bool:
-    return folder_path == folder or folder_path.startswith(folder + "/")
+    """Whether ``folder_path`` is ``folder`` or lies below it; the root ``""`` holds everything."""
+    return folder == ROOT_FOLDER or folder_path == folder or folder_path.startswith(folder + "/")
 
 
 def watched_root(folder_path: str, folders: list[str]) -> str | None:
     """The longest watched folder that holds ``folder_path``, else ``None``."""
-    matches = [folder for folder in folders if folder_path and _below(folder_path, folder)]
+    matches = [folder for folder in folders if _below(folder_path, folder)]
     return max(matches, key=len) if matches else None
+
+
+def folder_sort_key(path: str) -> list[str]:
+    """Sort key that keeps a folder right before its subfolders (the root first)."""
+    return path.split("/") if path else []
+
+
+def normalise_folders(folders: list[str]) -> list[str]:
+    """Trim end slashes, drop blanks and repeats; only an empty string ``""`` is the root.
+
+    Spaces inside a path are kept as they are: drive folders can end in a space.
+    """
+    out: set[str] = set()
+    for folder in folders:
+        if folder == ROOT_FOLDER:
+            out.add(ROOT_FOLDER)
+            continue
+        cleaned = folder.strip("/")
+        if cleaned.strip():
+            out.add(cleaned)
+    return sorted(out, key=folder_sort_key)
+
+
+def ancestors(path: str) -> list[str]:
+    """``"a/b/c"`` → ``["", "a", "a/b"]``; the root has none."""
+    if not path:
+        return []
+    parts = path.split("/")
+    return [ROOT_FOLDER] + ["/".join(parts[:i]) for i in range(1, len(parts))]
+
+
+def folder_tree(
+    index: dict[str, int], projects: dict[str, ProjectEntry], watched: list[str]
+) -> list[dict[str, Any]]:
+    """One row per folder (with all its ancestors), aggregated over its subfolders."""
+    paths: set[str] = {ROOT_FOLDER}
+    paths.update(index)
+    paths.update(p.folder_path for p in projects.values())
+    paths.update(watched)
+    for path in list(paths):
+        paths.update(ancestors(path))
+    watched_set = set(watched)
+    rows: list[dict[str, Any]] = []
+    for path in sorted(paths, key=folder_sort_key):
+        total = sum(count for p, count in index.items() if _below(p, path))
+        inside = [entry for entry in projects.values() if _below(entry.folder_path, path)]
+        counts = dict.fromkeys(ENTRY_STATES, 0)
+        for entry in inside:
+            for centry in entry.compositions.values():
+                if centry.state in counts:
+                    counts[centry.state] += 1
+        selected = path in watched_set
+        inherited = not selected and any(a in watched_set for a in ancestors(path))
+        rows.append(
+            {
+                "path": path,
+                "name": path.split("/")[-1] if path else ROOT_FOLDER_NAME,
+                "depth": len(path.split("/")) if path else 0,
+                "projects": total,
+                "seen": len(inside),
+                "counts": counts,
+                "pending": max(total - len(inside), 0),
+                "selected": selected,
+                "inherited": inherited,
+                "watched": selected or inherited,
+            }
+        )
+    return rows
 
 
 def event_for(
@@ -216,7 +303,7 @@ def event_for(
         return mapping[max(mapped, key=len)]
     root = watched_root(folder_path, folders)
     if root is not None and folder_path != root:
-        segment = folder_path[len(root) + 1 :].split("/")[0].strip()
+        segment = folder_path[len(root) :].lstrip("/").split("/")[0].strip()
         if segment:
             return segment
     return project_name
@@ -344,13 +431,16 @@ class DescriptSyncer:
         return self.manifest.model_dump_json(indent=2) + "\n"
 
     def _write(self, text: str) -> None:
+        # one tmp file per write: a selection save may run next to a round
+        tmp = self.manifest_path.with_name(f"{self.manifest_path.name}.{uuid4().hex}.tmp")
         try:
             self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.manifest_path.with_name(self.manifest_path.name + ".tmp")
             tmp.write_text(text, encoding="utf-8")
             os.replace(tmp, self.manifest_path)
         except OSError:
             logger.exception("could not write %s", self.manifest_path)
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
     def _save(self) -> None:
         """Write the manifest atomically."""
@@ -398,6 +488,73 @@ class DescriptSyncer:
             self._forced.append((project_id, composition_id))
         self._wake.set()
         return True
+
+    # ------------------------------------------------------------- folders
+
+    def watched(self) -> list[str]:
+        """The watched folders: the saved selection, else ``GAIA_DESCRIPT_FOLDERS``."""
+        if self.manifest.watched_folders is not None:
+            return list(self.manifest.watched_folders)
+        return folder_list(self.settings.descript_folders)
+
+    @property
+    def selection_made(self) -> bool:
+        return self.manifest.watched_folders is not None
+
+    def may_export(self) -> bool:
+        """Whether rounds export anything (or only refresh the folder index)."""
+        return self.selection_made or not self.settings.descript_require_selection
+
+    async def set_watched(self, folders: list[str]) -> list[str]:
+        """Save the folder selection and ask for a full round."""
+        self.manifest.watched_folders = normalise_folders(folders)
+        self._full_requested = True
+        self._wake.set()
+        await self._asave()
+        return list(self.manifest.watched_folders)
+
+    def _index_folders(self, projects: list[Project]) -> None:
+        """Rebuild the folder index from a complete listing."""
+        counts: dict[str, int] = {}
+        for p in projects:
+            counts[p.folder_path] = counts.get(p.folder_path, 0) + 1
+        self.manifest.folders = {path: counts[path] for path in sorted(counts, key=folder_sort_key)}
+        self.manifest.folders_refreshed_at = self._iso_now()
+
+    async def refresh_folders(self) -> bool:
+        """List the drive and rebuild only the folder index; ``False`` while a round runs."""
+        if self._lock.locked():
+            return False
+        rest = self._retry_not_before - time.monotonic()
+        if rest > 0:
+            raise DescriptRateLimited(RATE_LIMITED_WAITING, retry_after_s=rest)
+        async with self._lock:
+            try:
+                projects = await self.client.list_projects(sort="updated_at", direction="asc")
+            except DescriptAuthError:
+                self.manifest.last_error = UNAUTHORIZED_ERROR
+                await self._asave()
+                raise
+            except DescriptError as exc:
+                self.manifest.last_error = str(exc)
+                await self._asave()
+                raise
+            self._index_folders(projects)
+            self.manifest.last_error = ""
+            await self._asave()
+            return True
+
+    def folder_snapshot(self) -> dict[str, Any]:
+        """The folder tree for the /memory page; writes nothing."""
+        self.reconcile(save=False)
+        watched = self.watched()
+        return {
+            "folders": folder_tree(self.manifest.folders, self.manifest.projects, watched),
+            "watched": watched,
+            "selection_made": self.selection_made,
+            "waiting": not self.may_export(),
+            "refreshed_at": self.manifest.folders_refreshed_at,
+        }
 
     def _poll_seconds(self) -> float | None:
         minutes = float(self.settings.descript_poll_minutes or 0)
@@ -500,7 +657,12 @@ class DescriptSyncer:
         projects = await self.client.list_projects(
             updated_after=updated_after, sort="updated_at", direction="asc"
         )
-        folders = folder_list(settings.descript_folders)
+        if updated_after is None:
+            self._index_folders(projects)
+        if not self.may_export():
+            rnd.waiting = True
+            return
+        folders = self.watched()
         mapping = event_map(settings.descript_event_map)
         candidates = [p for p in projects if watched_root(p.folder_path, folders) is not None]
         candidates.sort(key=lambda p: p.updated_at)
@@ -837,7 +999,10 @@ class DescriptSyncer:
             "last_error": self.manifest.last_error,
             "next_sync": self.next_sync,
             "poll_minutes": self.settings.descript_poll_minutes,
-            "folders": folder_list(self.settings.descript_folders),
+            "folders": self.watched(),
+            "selection_made": self.selection_made,
+            "waiting": not self.may_export(),
+            "folders_refreshed_at": self.manifest.folders_refreshed_at,
             "projects": len(self.manifest.projects),
             "counts": counts,
             "entries": [row for _, row in rows[:MAX_ENTRIES_SHOWN]],

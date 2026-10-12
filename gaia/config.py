@@ -188,6 +188,9 @@ class Settings(BaseSettings):
     descript_api_base: str = "https://descriptapi.com/v1"
     #: Drive folders to watch, `;`-separated; subfolders are included.
     descript_folders: str = "07 Full events;08 Interviews;09 Highlights"
+    #: Until a folder selection is saved on /memory, only the folder index is
+    #: refreshed and nothing is exported; false = GAIA_DESCRIPT_FOLDERS applies at once.
+    descript_require_selection: bool = True
     #: `folder path=Event name;…` — projects below that path belong to that event
     #: (longest prefix wins).
     descript_event_map: str = "08 Interviews=Interviews;09 Highlights=Highlights"

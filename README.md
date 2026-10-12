@@ -356,7 +356,9 @@ has none by default). A restart during a job marks it `aborted`; press
 Lucian edits in Descript, so she reads his drive herself. Every
 `GAIA_DESCRIPT_POLL_MINUTES` (5) the server looks into the folders in
 `GAIA_DESCRIPT_FOLDERS`, subfolders included (polling: the Descript API has no
-webhooks). Every composition of a new or changed project is exported as
+webhooks). The folders are chosen on `/memory` under **Folders** (a checkbox
+per folder; a chosen folder includes its subfolders, "(drive root)" is the
+whole drive), and a saved selection replaces `GAIA_DESCRIPT_FOLDERS`. Every composition of a new or changed project is exported as
 markdown with speaker labels and timestamps, put into
 `knowledge/inbox/descript/<event-slug>/<batch>/` and processed like an upload:
 one job per event and round (`gaia-prep --distill`, `gaia-ingest`, overview).
@@ -380,12 +382,14 @@ one job per event and round (`gaia-prep --distill`, `gaia-ingest`, overview).
   of its own.
 - **Errors** (invalid token, rate limit) show on the page. **Sync now** does a
   full listing.
+- **Folders.** /memory shows the drive's folder tree with, per folder, how many projects it holds, how many she has looked at and how their compositions ended (in her memory, on their way, skipped, duplicates, failed, to go). Choose folders, **Save selection**; the next round lists the whole drive. **Refresh folders** re-reads the tree without exporting anything. With `GAIA_DESCRIPT_REQUIRE_SELECTION` (default on) nothing is exported until a selection is saved — the page says "waiting for a folder selection"; the tree still fills, so you can choose before the first run. The selection lives in `data/descript_sync.json`.
 
 | setting | default | effect |
 | --- | --- | --- |
 | `GAIA_DESCRIPT_API_KEY` | empty | Descript API token; empty = off |
 | `GAIA_DESCRIPT_API_BASE` | `https://descriptapi.com/v1` | API base URL |
-| `GAIA_DESCRIPT_FOLDERS` | `07 Full events;08 Interviews;09 Highlights` | drive folders to watch, `;`-separated, subfolders included |
+| `GAIA_DESCRIPT_FOLDERS` | `07 Full events;08 Interviews;09 Highlights` | drive folders to watch, `;`-separated, subfolders included; a selection saved on /memory replaces it |
+| `GAIA_DESCRIPT_REQUIRE_SELECTION` | `true` | export nothing until folders are chosen on /memory; `false` = the folders setting applies at once |
 | `GAIA_DESCRIPT_EVENT_MAP` | `08 Interviews=Interviews;09 Highlights=Highlights` | `folder path=Event name;...`, longest prefix wins |
 | `GAIA_DESCRIPT_POLL_MINUTES` | `5` | minutes between two looks at the drive; 0 = only on "Sync now" |
 | `GAIA_DESCRIPT_MIN_WORDS` | `20` | shorter transcripts are skipped |
@@ -394,7 +398,8 @@ one job per event and round (`gaia-prep --distill`, `gaia-ingest`, overview).
 | `GAIA_DESCRIPT_TIMEOUT_S` | `90` | timeout of a Descript API call, in seconds |
 
 The token comes from Descript, Settings, API Tokens, and is bound to the drive;
-paste the whole `dx_bearer_...:dx_secret_...` string. On the first run the
+paste the whole `dx_bearer_...:dx_secret_...` string. Choose the folders on
+/memory first; until then she only reads the folder list. On the first run the
 drive holds about 300 projects, and each round takes only
 `GAIA_DESCRIPT_MAX_PER_SYNC` (20) compositions, so she catches up over several
 rounds. With an OpenRouter key every new session costs distill calls. In

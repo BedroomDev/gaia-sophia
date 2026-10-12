@@ -172,10 +172,14 @@ page shows its progress. No restart is needed. Large recordings need a reverse
 proxy without a small body limit (Coolify/Traefik has none by default), and the
 limits `GAIA_UPLOAD_MAX_FILE_MB` (512) and `GAIA_UPLOAD_MAX_FILES` (20) apply.
 
-**From Descript (no clicks at all).** Set `GAIA_DESCRIPT_API_KEY` (Descript,
+**From Descript (a few clicks once).** Set `GAIA_DESCRIPT_API_KEY` (Descript,
 Settings, API Tokens; the whole `dx_bearer_...:dx_secret_...` string) and
-restart. `/memory` then shows "Descript: connected to <drive>". The first round
-runs after 20 seconds, then every 5 minutes. The drive holds about 300
+restart. `/memory` then shows "Descript: connected to <drive> · waiting for a
+folder selection". Open **Folders** in the Descript panel, tick the folders she
+should read (subfolders included), **Save selection** — the first full round
+starts right away, then every 5 minutes. Nothing is exported before that
+(`GAIA_DESCRIPT_REQUIRE_SELECTION=true`); set it to `false` to let
+`GAIA_DESCRIPT_FOLDERS` apply without a click. The drive holds about 300
 projects, so throttle the first run with `GAIA_DESCRIPT_MAX_PER_SYNC` (20
 compositions per round).
 

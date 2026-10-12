@@ -6,6 +6,7 @@ transcripts or recordings with their event metadata, writes them below
 the folder to the :class:`~gaia.rag.pipeline.PipelineRunner`, which turns it
 into session files and passages in the background.  ``/memory/jobs`` reports
 those runs, ``/memory/sessions`` what she remembers so far.
+``/memory/descript/folders`` shows and sets which drive folders she reads.
 
 The Basic Auth middleware (or the upload token) guards every route; the
 mutating ones additionally refuse requests a browser marks as cross-site.
@@ -40,6 +41,7 @@ from pydantic import BaseModel, ValidationError
 from gaia.api import dashboard as dashboard_api
 from gaia.api import state as app_state
 from gaia.api.deps import verify_same_site
+from gaia.descript.client import DescriptError
 from gaia.rag import formats, schema
 from gaia.rag.chunker import parse_front_matter
 from gaia.rag.pipeline import INBOX_DIR, JobFile, kind_of, new_job_id
@@ -67,6 +69,9 @@ MAX_SPEAKERS = 32
 MAX_SPEAKER_CHARS = 60
 #: How many inbox files ``/memory/sessions`` lists at most.
 MAX_PENDING = 200
+#: At most this many watched Descript folders, each at most this long.
+MAX_WATCHED_FOLDERS = 200
+MAX_FOLDER_CHARS = 500
 
 _LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -88,6 +93,9 @@ NOT_CONFIGURED_SNAPSHOT: dict[str, Any] = {
     "next_sync": "",
     "poll_minutes": 0,
     "folders": [],
+    "selection_made": False,
+    "waiting": False,
+    "folders_refreshed_at": "",
     "projects": 0,
     "counts": {},
     "entries": [],
@@ -97,6 +105,10 @@ NOT_CONFIGURED_SNAPSHOT: dict[str, Any] = {
 class ForceRequest(BaseModel):
     project_id: str
     composition_id: str
+
+
+class WatchedFoldersRequest(BaseModel):
+    watched: list[str]
 
 
 # ----------------------------------------------------------------- helpers
@@ -246,6 +258,15 @@ def _pipeline(request: Request) -> Any | None:
 
 def _descript(request: Request) -> Any | None:
     return app_state.get(request, "descript")
+
+
+def _descript_or_503(request: Request) -> Any:
+    syncer = _descript(request)
+    if syncer is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=DESCRIPT_UNAVAILABLE
+        )
+    return syncer
 
 
 def _knowledge_dir(request: Request) -> Path:
@@ -440,11 +461,7 @@ async def descript_status(request: Request) -> dict[str, Any]:
 @router.post("/memory/descript/sync", dependencies=[Depends(verify_same_site)])
 async def descript_sync(request: Request) -> dict[str, Any]:
     """Ask the sync for a full round now."""
-    syncer = _descript(request)
-    if syncer is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=DESCRIPT_UNAVAILABLE
-        )
+    syncer = _descript_or_503(request)
     if not syncer.request_sync(full=True):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=SYNC_RUNNING)
     return {"started": True, **syncer.snapshot()}
@@ -453,11 +470,7 @@ async def descript_sync(request: Request) -> dict[str, Any]:
 @router.post("/memory/descript/force", dependencies=[Depends(verify_same_site)])
 async def descript_force(request: Request, body: ForceRequest) -> dict[str, Any]:
     """Export one known composition again, past the length and duplicate checks."""
-    syncer = _descript(request)
-    if syncer is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=DESCRIPT_UNAVAILABLE
-        )
+    syncer = _descript_or_503(request)
     entry = syncer.manifest.projects.get(body.project_id)
     if entry is None or body.composition_id not in entry.compositions:
         raise HTTPException(
@@ -467,6 +480,37 @@ async def descript_force(request: Request, body: ForceRequest) -> dict[str, Any]
     if syncer.running or not syncer.force(body.project_id, body.composition_id):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=SYNC_RUNNING)
     return {"started": True}
+
+
+@router.get("/memory/descript/folders")
+async def descript_folders(request: Request) -> dict[str, Any]:
+    """The drive's folder tree and which folders she reads."""
+    return _descript_or_503(request).folder_snapshot()
+
+
+@router.put("/memory/descript/folders", dependencies=[Depends(verify_same_site)])
+async def descript_set_folders(request: Request, body: WatchedFoldersRequest) -> dict[str, Any]:
+    """Save which folders she reads; a full round follows."""
+    syncer = _descript_or_503(request)
+    if len(body.watched) > MAX_WATCHED_FOLDERS:
+        raise _bad_request(f"At most {MAX_WATCHED_FOLDERS} folders can be watched.")
+    if any(len(path) > MAX_FOLDER_CHARS for path in body.watched):
+        raise _bad_request(f"A folder path is longer than {MAX_FOLDER_CHARS} characters.")
+    await syncer.set_watched(body.watched)
+    return syncer.folder_snapshot()
+
+
+@router.post("/memory/descript/folders/refresh", dependencies=[Depends(verify_same_site)])
+async def descript_refresh_folders(request: Request) -> dict[str, Any]:
+    """List the drive again and rebuild only the folder index."""
+    syncer = _descript_or_503(request)
+    try:
+        started = await syncer.refresh_folders()
+    except DescriptError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from None
+    if not started:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=SYNC_RUNNING)
+    return syncer.folder_snapshot()
 
 
 @router.get("/memory/sessions")
