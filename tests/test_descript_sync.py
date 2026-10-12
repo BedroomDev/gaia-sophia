@@ -24,6 +24,7 @@ from gaia.descript.client import (
 )
 from gaia.descript.sync import (
     MANIFEST_FILE,
+    RATE_LIMITED_WAITING,
     STATE_DUPLICATE,
     STATE_ERROR,
     STATE_FAILED,
@@ -32,9 +33,11 @@ from gaia.descript.sync import (
     STATE_SYNCED,
     SYNC_ERROR,
     SYNC_IDLE,
+    UNAUTHORIZED_ERROR,
     CompositionEntry,
     DescriptSyncer,
     ProjectEntry,
+    SyncRound,
     ancestors,
     event_for,
     event_map,
@@ -43,6 +46,7 @@ from gaia.descript.sync import (
     inbox_filename,
     normalise_folders,
     render_inbox_file,
+    round_summary,
     title_for,
     watched_root,
 )
@@ -150,6 +154,7 @@ def settings(tmp_path: Path) -> Settings:
         descript_api_key="x",
         descript_poll_minutes=0,
         descript_require_selection=False,
+        descript_min_call_interval_s=0,
         data_dir=tmp_path / "data",
         knowledge_dir=tmp_path / "knowledge",
         embedder="hash",
@@ -575,7 +580,7 @@ async def test_rate_limited_waits(settings: Settings) -> None:
     rnd = await syncer.sync(full=True)
     assert rnd is not None and syncer.state == SYNC_ERROR
     assert "rate limited" in syncer.manifest.last_error
-    assert "5 s" in syncer.manifest.last_error
+    assert "60 s" in syncer.manifest.last_error  # never less than a minute
     client.calls.clear()
     client.fail = None
     rnd = await syncer.sync()
@@ -611,6 +616,22 @@ class GatedClient(FakeDescriptClient):
         self.entered.set()
         await self.gate.wait()
         return await super().status()
+
+
+class ExportGatedClient(FakeDescriptClient):
+    """Stops inside the first ``export_transcript`` until ``gate`` is set."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.gate = asyncio.Event()
+        self.entered = asyncio.Event()
+
+    async def export_transcript(
+        self, project_id: str, composition_id: str | None = None, **kwargs: Any
+    ) -> str:
+        self.entered.set()
+        await self.gate.wait()
+        return await super().export_transcript(project_id, composition_id, **kwargs)
 
 
 async def test_only_one_sync_at_a_time(settings: Settings) -> None:
@@ -684,6 +705,8 @@ async def test_snapshot_shape(settings: Settings) -> None:
         "last_full",
         "last_error",
         "next_sync",
+        "progress",
+        "last_round",
         "poll_minutes",
         "folders",
         "selection_made",
@@ -1040,3 +1063,254 @@ async def test_refresh_folders_only_lists(settings: Settings) -> None:
     assert await busy.refresh_folders() is False
     gated.gate.set()
     await first
+
+
+# ------------------------------------------------------- progress and last round
+
+
+async def test_progress_while_reading_then_last_round(settings: Settings) -> None:
+    comps = [Composition(id="c1", name="Keynote", duration=600.0)]
+    client = ExportGatedClient(
+        [project("p1", "Cork", comps=comps)], {("p1", "c1"): transcript(sentences(10))}
+    )
+    syncer = DescriptSyncer(settings, client, FakePipeline())
+    task = asyncio.create_task(syncer.sync(full=True))
+    try:
+        await asyncio.wait_for(client.entered.wait(), 5)
+        snap = syncer.snapshot()
+        assert snap["state"] == "syncing"
+        progress = snap["progress"]
+        assert progress["phase"] == "reading"
+        assert progress["project"] == "Cork" and progress["composition"] == "Keynote"
+        assert progress["exported"] == 0 and progress["seen"] == 1
+        assert progress["max"] == settings.descript_max_per_sync
+        assert progress["started"]
+        assert snap["last_round"] is None
+    finally:
+        client.gate.set()
+    rnd = await task
+    assert rnd is not None
+    snap = syncer.snapshot()
+    assert snap["progress"] is None
+    last = snap["last_round"]
+    assert last["exported"] == 1 and last["queued"] == 1
+    assert last["jobs"] == rnd.jobs == ["job-1"]
+    assert last["duration_s"] >= 0
+    assert last["full"] is True and last["waiting"] is False and last["errors"] == []
+    assert last["started"] and last["finished"]
+    saved = json.loads((Path(settings.data_dir) / MANIFEST_FILE).read_text())
+    assert saved["last_round"]["exported"] == 1
+
+
+async def test_last_round_of_a_waiting_round(settings: Settings) -> None:
+    strict = settings.model_copy(update={"descript_require_selection": True})
+    syncer, _, _ = make(strict, [project("p1", "Cork")], {("p1", None): transcript(sentences(10))})
+    await syncer.sync(full=True)
+    last = syncer.manifest.last_round
+    assert last is not None and last["waiting"] is True and last["exported"] == 0
+    assert syncer.progress is None
+
+
+async def test_last_round_of_a_failed_round(settings: Settings) -> None:
+    syncer, client, _ = make(settings, [project("p1", "A")], {})
+    client.fail = DescriptAuthError("refused", status=401)
+    await syncer.sync()
+    last = syncer.manifest.last_round
+    assert last is not None and UNAUTHORIZED_ERROR in last["errors"]
+    assert syncer.state == SYNC_ERROR and syncer.progress is None
+
+    client.fail = DescriptRateLimited("slow down", status=429, retry_after_s=60)
+    await syncer.sync()
+    client.fail = None
+    await syncer.sync()
+    last = syncer.manifest.last_round
+    assert last is not None and last["errors"] == [RATE_LIMITED_WAITING]
+    assert syncer.state == SYNC_ERROR and syncer.progress is None
+
+
+def test_round_summary() -> None:
+    rnd = SyncRound(full=True, seen=3, exported=2, queued=2, jobs=["j"], errors=["e"])
+    start, end = "2026-03-01T10:00:00+00:00", "2026-03-01T10:00:12+00:00"
+    summary = round_summary(rnd, start, end)
+    assert summary["duration_s"] == 12.0
+    assert set(summary) == {
+        "full",
+        "seen",
+        "unchanged",
+        "exported",
+        "queued",
+        "skipped",
+        "duplicates",
+        "waiting",
+        "calls",
+        "errors",
+        "jobs",
+        "started",
+        "finished",
+        "duration_s",
+    }
+    summary["jobs"].append("x")
+    assert rnd.jobs == ["j"]
+    assert round_summary(rnd, end, start)["duration_s"] == 0.0
+    assert round_summary(rnd, "", "")["duration_s"] == 0.0
+
+
+async def test_manifest_without_last_round_loads(settings: Settings) -> None:
+    path = Path(settings.data_dir) / MANIFEST_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "cursor": "c"}), encoding="utf-8")
+    syncer, _, _ = make(settings, [], {})
+    syncer.load()
+    assert syncer.manifest.last_round is None and syncer.manifest.cursor == "c"
+
+
+async def test_next_sync_after_a_direct_round(settings: Settings) -> None:
+    polled = settings.model_copy(update={"descript_poll_minutes": 5})
+    syncer = DescriptSyncer(
+        polled,
+        FakeDescriptClient([project("p1", "A")], {("p1", None): transcript(sentences(10))}),
+        FakePipeline(),
+        now=lambda: datetime(2026, 3, 1, 10, 0, tzinfo=UTC),
+    )
+    await syncer.sync(full=True)
+    assert syncer.next_sync == "2026-03-01T10:05:00+00:00"
+
+    plain, _, _ = make(settings, [project("p1", "A")], {("p1", None): transcript(sentences(10))})
+    await plain.sync(full=True)
+    assert plain.next_sync == ""
+
+
+async def test_a_failed_save_still_ends_the_round(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    syncer, _, _ = make(settings, [project("p1", "A")], {("p1", None): transcript(sentences(10))})
+
+    def broken(text: str) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(syncer, "_write", broken)
+    with pytest.raises(OSError):
+        await syncer.sync(full=True)
+    assert syncer.progress is None and syncer.state != "syncing"
+
+    syncer._retry_not_before = time.monotonic() + 60
+    with pytest.raises(OSError):
+        await syncer.sync()
+    assert syncer.progress is None and syncer.state == SYNC_ERROR
+
+
+async def test_next_sync_announces_the_first_round(settings: Settings) -> None:
+    polled = settings.model_copy(update={"descript_poll_minutes": 5})
+    syncer = DescriptSyncer(
+        polled,
+        FakeDescriptClient(),
+        FakePipeline(),
+        now=lambda: datetime(2026, 3, 1, 10, 0, tzinfo=UTC),
+    )
+    syncer.initial_delay_s = 20
+    await syncer.start()
+    try:
+        assert syncer.next_sync == "2026-03-01T10:00:20+00:00"
+    finally:
+        await syncer.stop()
+
+
+async def test_pacer_spaces_the_calls(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    paced = settings.model_copy(update={"descript_min_call_interval_s": 1.5})
+    syncer, _, _ = make(paced, [], {})
+    clock = [100.0]
+    slept: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr("gaia.descript.sync.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("gaia.descript.sync.asyncio.sleep", fake_sleep)
+    rnd = SyncRound(full=True)
+    await syncer._pace(rnd)
+    assert slept == []
+    clock[0] += 0.5
+    await syncer._pace(rnd)
+    assert slept == [pytest.approx(1.0)]
+    clock[0] += 2.0
+    await syncer._pace(rnd)
+    assert len(slept) == 1 and rnd.calls == 3
+
+
+async def test_repeated_rate_limits_double_the_wait(settings: Settings) -> None:
+    syncer, client, _ = make(settings, [project("p1", "A")], {})
+    client.fail = DescriptRateLimited("slow down", status=429, retry_after_s=5)
+    await syncer.sync(full=True)
+    assert "60 s" in syncer.manifest.last_error
+    first = syncer._retry_not_before - time.monotonic()
+    syncer._retry_not_before = 0.0
+    await syncer.sync(full=True)
+    assert "120 s" in syncer.manifest.last_error
+    second = syncer._retry_not_before - time.monotonic()
+    assert second == pytest.approx(2 * first, abs=1.0)
+    syncer._retry_not_before = 0.0
+    client.fail = None
+    await syncer.sync(full=True)
+    assert syncer._rate_limit_strikes == 0
+    assert [syncer._rate_limit_wait(None) for _ in range(6)] == [60, 120, 240, 480, 960, 960]
+
+
+async def test_last_round_counts_the_calls(settings: Settings) -> None:
+    syncer, _, _ = make(settings, [project("p1", "A")], {("p1", None): transcript(sentences(10))})
+    rnd = await syncer.sync(full=True)
+    assert rnd is not None and rnd.calls == 3  # list, get_project, export
+    last = syncer.manifest.last_round
+    assert last is not None and last["calls"] == 3
+
+
+async def test_refresh_folders_backs_off_on_a_rate_limit(settings: Settings) -> None:
+    syncer, client, _ = make(settings, [project("p1", "Cork")], {})
+    client.fail = DescriptRateLimited("slow down", status=429, retry_after_s=5)
+    with pytest.raises(DescriptRateLimited):
+        await syncer.refresh_folders()
+    assert "60 s" in syncer.manifest.last_error
+    assert syncer._retry_not_before - time.monotonic() > 55
+    client.fail = None
+    client.calls.clear()
+    with pytest.raises(DescriptRateLimited, match="rate limited"):
+        await syncer.refresh_folders()
+    assert client.calls == []
+
+
+async def test_a_failed_submit_still_ends_the_round(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    syncer, _, _ = make(settings, [project("p1", "A")], {("p1", None): transcript(sentences(10))})
+
+    def broken(rnd: SyncRound, batches: dict[str, Any]) -> None:
+        raise RuntimeError("pipeline gone")
+
+    monkeypatch.setattr(syncer, "_submit", broken)
+    with pytest.raises(RuntimeError):
+        await syncer.sync(full=True)
+    assert syncer.progress is None and syncer.state != "syncing"
+    assert syncer._current is None
+
+
+async def test_the_real_client_is_paced_per_request(settings: Settings) -> None:
+    import httpx
+
+    from gaia.descript.client import DescriptClient
+
+    answers = [
+        {"drive_id": "d", "drive_name": "D", "api_version": "v1"},
+        {"data": [], "pagination": {"next_cursor": "c2"}},
+        {"data": [], "pagination": {}},
+    ]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=answers.pop(0))
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    client = DescriptClient("k", client=http)
+    syncer = DescriptSyncer(settings, client, FakePipeline())
+    rnd = await syncer.sync(full=True)
+    assert rnd is not None and rnd.calls == 3  # status and two listing pages
+    assert client.before_request is not None
+    await http.aclose()

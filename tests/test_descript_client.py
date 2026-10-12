@@ -328,3 +328,17 @@ async def test_fake_fail_raises_from_every_method() -> None:
         with pytest.raises(DescriptRateLimited):
             await call
     assert len(fake.calls) == 4
+
+
+async def test_before_request_runs_for_every_page() -> None:
+    script = Script({"api_version": "v1"}, page("a", next_cursor="c2"), page("b"))
+    client = script.client()
+    seen: list[int] = []
+
+    async def hook() -> None:
+        seen.append(len(script.requests))
+
+    client.before_request = hook
+    await client.status()
+    await client.list_projects()
+    assert seen == [0, 1, 2]  # each time before the request goes out

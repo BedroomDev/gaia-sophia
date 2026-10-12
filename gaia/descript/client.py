@@ -14,6 +14,7 @@ with the seconds to wait — so callers have exactly one family to catch.
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -124,8 +125,11 @@ class DescriptClient:
         base_url: str = API_BASE,
         timeout_s: float = 90.0,
         client: httpx.AsyncClient | None = None,
+        before_request: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
+        #: Awaited before every HTTP request (each page counts); the syncer paces with it.
+        self.before_request = before_request
         self._api_key = api_key
         self._timeout = httpx.Timeout(timeout_s, connect=10.0)
         self._client = client if client is not None else httpx.AsyncClient(timeout=self._timeout)
@@ -145,6 +149,8 @@ class DescriptClient:
         json: dict[str, Any] | None = None,
         accept: str = ACCEPT_JSON,
     ) -> httpx.Response:
+        if self.before_request is not None:
+            await self.before_request()
         try:
             response = await self._client.request(
                 method,

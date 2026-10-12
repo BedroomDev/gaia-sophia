@@ -36,6 +36,11 @@ const descriptFolderTree = $('descript-folder-tree');
 const descriptFoldersSave = $('descript-folders-save');
 const descriptFoldersRefresh = $('descript-folders-refresh');
 const descriptFoldersWhen = $('descript-folders-when');
+const descriptProgress = $('descript-progress');
+const descriptPhase = $('descript-phase');
+const descriptCounts = $('descript-counts');
+const descriptLastRound = $('descript-last-round');
+const descriptNext = $('descript-next');
 
 let status = null;
 let files = [];
@@ -44,6 +49,10 @@ let folderRows = [];
 let folderSelection = new Set();
 let foldersLoaded = false;
 let lastDescriptState = '';
+let descriptPollTimer = null;
+let descriptNextSync = '';
+let descriptPollMinutes = 0;
+let lastDescriptPollAt = 0;
 let jobStates = new Map();
 let pollTimer = null;
 
@@ -447,13 +456,80 @@ async function descriptDetail(res, fallback) {
   return fallback;
 }
 
+function phaseText(p) {
+  switch (p.phase) {
+    case 'listing': return 'listing the drive';
+    case 'scanning': return 'checking what changed';
+    case 'reading':
+      return `reading ${p.project}${p.composition && p.composition !== p.project ? ' — ' + p.composition : ''}`;
+    case 'submitting': return `handing ${p.files} file${p.files === 1 ? '' : 's'} to the pipeline`;
+    default: return p.phase || '';
+  }
+}
+
+function renderProgress(d) {
+  const p = d.state === 'syncing' ? d.progress : null;
+  descriptProgress.hidden = !p;
+  if (!p) return;
+  descriptPhase.textContent = phaseText(p);
+  descriptCounts.textContent =
+    `${p.exported ?? 0} of ${p.max ?? 0} exported this round · seen ${p.seen ?? 0} · unchanged ${p.unchanged ?? 0} · ` +
+    `skipped ${p.skipped ?? 0} · duplicates ${p.duplicates ?? 0} · errors ${p.errors ?? 0}`;
+}
+
+function renderLastRound(r) {
+  descriptLastRound.hidden = !r;
+  if (!r) return;
+  descriptLastRound.replaceChildren();
+  const text =
+    `Last round ${formatWhen(r.finished) || formatWhen(r.started)} (${Number(r.duration_s ?? 0).toFixed(1)} s): ` +
+    `seen ${r.seen ?? 0}, exported ${r.exported ?? 0}, queued ${r.queued ?? 0}, skipped ${r.skipped ?? 0}, ` +
+    `duplicates ${r.duplicates ?? 0}, errors ${(r.errors || []).length}` +
+    (r.waiting ? ' — waiting for a folder selection' : '');
+  descriptLastRound.append(text);
+  for (const id of r.jobs || []) {
+    const a = el('a', 'job');
+    a.href = '#job-' + id;
+    descriptLastRound.append(' ', a);
+  }
+  if (r.errors && r.errors.length) {
+    descriptLastRound.append(el('span', ' — ' + r.errors.join('; '), 'err'));
+  }
+}
+
+function renderCountdown() {
+  if (lastDescriptState === 'syncing' || !(descriptPollMinutes > 0)) {
+    descriptNext.textContent = '';
+    return;
+  }
+  const ms = descriptNextSync ? Date.parse(descriptNextSync) - Date.now() : NaN;
+  if (!descriptNextSync || ms <= 0) {
+    // A round is due or about to start: look every 3 s until it shows up.
+    if (Date.now() - lastDescriptPollAt >= POLL_ACTIVE_MS) loadDescript();
+  }
+  if (Number.isNaN(ms)) {
+    descriptNext.textContent = '';
+  } else if (ms <= 0) {
+    descriptNext.textContent = 'next look any moment';
+  } else {
+    const m = Math.floor(ms / 60000);
+    const s = Math.floor((ms % 60000) / 1000);
+    descriptNext.textContent = `next look in ${m}:${String(s).padStart(2, '0')}`;
+  }
+}
+
 async function loadDescript() {
+  clearTimeout(descriptPollTimer);
+  lastDescriptPollAt = Date.now();
   try {
     const d = await getJson(DESCRIPT_URL);
     if (!d.configured) {
       descriptStatus.textContent = 'Descript: not configured (set GAIA_DESCRIPT_API_KEY on the server).';
       descriptSync.hidden = true;
       descriptFolders.hidden = true;
+      descriptProgress.hidden = true;
+      descriptLastRound.hidden = true;
+      descriptNext.textContent = '';
       descriptEntries.replaceChildren();
       return;
     }
@@ -464,14 +540,26 @@ async function loadDescript() {
       `${c.synced ?? 0} compositions in her memory, ${c.queued ?? 0} on their way, ${c.duplicate ?? 0} duplicates skipped` +
       (d.waiting ? ' · waiting for a folder selection' : '');
     if (d.selection_made === false && !descriptFolders.open) descriptFolders.open = true;
-    if (lastDescriptState === 'syncing' && d.state !== 'syncing' && descriptFolders.open) loadFolders();
+    const wasSyncing = lastDescriptState === 'syncing';
     lastDescriptState = d.state;
+    descriptNextSync = d.next_sync || '';
+    descriptPollMinutes = Number(d.poll_minutes) || 0;
+    renderProgress(d);
+    renderLastRound(d.last_round);
+    renderCountdown();
     descriptSync.hidden = false;
     descriptSync.disabled = d.state === 'syncing';
+    descriptSync.textContent = d.state === 'syncing' ? 'Syncing…' : 'Sync now';
+    if (wasSyncing && d.state !== 'syncing') {
+      loadJobs();
+      if (descriptFolders.open) loadFolders();
+    }
     if (d.last_error) setDescriptMessage(d.last_error, true);
     const entries = Array.isArray(d.entries) ? d.entries.slice(0, 20) : [];
     descriptEntries.replaceChildren(...entries.map(renderDescriptEntry));
+    if (d.state === 'syncing') descriptPollTimer = setTimeout(loadDescript, POLL_ACTIVE_MS);
   } catch (err) {
+    descriptProgress.hidden = true;
     descriptStatus.textContent = err.message;
   }
 }
@@ -488,12 +576,13 @@ descriptSync.addEventListener('click', async () => {
       setDescriptMessage(await descriptDetail(res, `Sync did not start (${res.status}).`), true);
     } else {
       setDescriptMessage('Looking at the drive…');
+      await loadDescript();
       await loadJobs();
     }
   } catch (err) {
     setDescriptMessage(err.message, true);
   }
-  descriptSync.disabled = false;
+  descriptSync.disabled = lastDescriptState === 'syncing';
 });
 
 /* ---------- descript folders ---------- */
@@ -687,6 +776,7 @@ async function checkDashboard() {
 
 /* ---------- start ---------- */
 
+setInterval(renderCountdown, 1000);
 renderFiles();
 loadStatus().then(renderFiles);
 loadJobs();

@@ -71,8 +71,15 @@
     <section id="descript-panel" class="panel">
       <h2>Descript</h2>
       <p id="descript-status" class="hint">Loading…</p>
+      <div id="descript-progress" class="progress-strip" hidden>
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="descript-phase" class="progress-phase"></span>
+        <span id="descript-counts" class="progress-counts"></span>
+      </div>
+      <p id="descript-last-round" class="hint" hidden></p>
       <div class="actions">
         <button type="button" id="descript-sync" class="small" hidden>Sync now</button>
+        <span id="descript-next" class="hint"></span>
       </div>
       <p id="descript-message" class="message" aria-live="polite"></p>
       <details id="descript-folders" hidden>

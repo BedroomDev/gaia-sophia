@@ -91,6 +91,8 @@ NOT_CONFIGURED_SNAPSHOT: dict[str, Any] = {
     "last_full": "",
     "last_error": "",
     "next_sync": "",
+    "progress": None,
+    "last_round": None,
     "poll_minutes": 0,
     "folders": [],
     "selection_made": False,

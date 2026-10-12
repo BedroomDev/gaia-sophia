@@ -382,6 +382,7 @@ one job per event and round (`gaia-prep --distill`, `gaia-ingest`, overview).
   of its own.
 - **Errors** (invalid token, rate limit) show on the page. **Sync now** does a
   full listing.
+- **Live status.** While a round runs the page shows what she is doing (listing the drive, reading a composition, handing files to the pipeline) with the round's counters and polls every 3 s; below it the last round's summary with links to its jobs, and a countdown to the next automatic look.
 - **Folders.** /memory shows the drive's folder tree with, per folder, how many projects it holds, how many she has looked at and how their compositions ended (in her memory, on their way, skipped, duplicates, failed, to go). Choose folders, **Save selection**; the next round lists the whole drive. **Refresh folders** re-reads the tree without exporting anything. With `GAIA_DESCRIPT_REQUIRE_SELECTION` (default on) nothing is exported until a selection is saved — the page says "waiting for a folder selection"; the tree still fills, so you can choose before the first run. The selection lives in `data/descript_sync.json`.
 
 | setting | default | effect |
@@ -393,7 +394,8 @@ one job per event and round (`gaia-prep --distill`, `gaia-ingest`, overview).
 | `GAIA_DESCRIPT_EVENT_MAP` | `08 Interviews=Interviews;09 Highlights=Highlights` | `folder path=Event name;...`, longest prefix wins |
 | `GAIA_DESCRIPT_POLL_MINUTES` | `5` | minutes between two looks at the drive; 0 = only on "Sync now" |
 | `GAIA_DESCRIPT_MIN_WORDS` | `20` | shorter transcripts are skipped |
-| `GAIA_DESCRIPT_MAX_PER_SYNC` | `20` | compositions handed to the pipeline per round |
+| `GAIA_DESCRIPT_MAX_PER_SYNC` | `10` | compositions handed to the pipeline per round |
+| `GAIA_DESCRIPT_MIN_CALL_INTERVAL_S` | `1.5` | pause between two Descript API calls, in seconds |
 | `GAIA_DESCRIPT_DUPLICATE_THRESHOLD` | `0.8` | overlap at or above which a transcript counts as a duplicate |
 | `GAIA_DESCRIPT_TIMEOUT_S` | `90` | timeout of a Descript API call, in seconds |
 
@@ -401,7 +403,7 @@ The token comes from Descript, Settings, API Tokens, and is bound to the drive;
 paste the whole `dx_bearer_...:dx_secret_...` string. Choose the folders on
 /memory first; until then she only reads the folder list. On the first run the
 drive holds about 300 projects, and each round takes only
-`GAIA_DESCRIPT_MAX_PER_SYNC` (20) compositions, so she catches up over several
+`GAIA_DESCRIPT_MAX_PER_SYNC` (10) compositions, so she catches up over several
 rounds. With an OpenRouter key every new session costs distill calls. In
 steady state it is one small GET per poll; exports happen only on changes.
 

@@ -59,6 +59,7 @@ def descript_app(tmp_path: Path, **overrides: Any) -> Any:
         "descript_api_key": "x",
         "descript_poll_minutes": 0,
         "descript_require_selection": False,
+        "descript_min_call_interval_s": 0,
         **overrides,
     }
     app = create_app(make_settings(tmp_path, **values))
@@ -80,6 +81,7 @@ def test_not_configured(tmp_path: Path) -> None:
     with TestClient(create_app(make_settings(tmp_path))) as client:
         body = client.get("/memory/descript").json()
         assert body["configured"] is False
+        assert body["progress"] is None and body["last_round"] is None
         assert client.post("/memory/descript/sync").status_code == 503
         forced = {"project_id": "p1", "composition_id": "c1"}
         assert client.post("/memory/descript/force", json=forced).status_code == 503
@@ -97,6 +99,8 @@ def test_sync_feeds_the_pipeline(tmp_path: Path) -> None:
         assert body["configured"] is True
         assert body["drive"] in ("", "Lucian")
         assert isinstance(body["entries"], list)
+        assert "progress" in body and "last_round" in body
+        assert body["progress"] is None and body["last_round"] is None
 
         resp = client.post("/memory/descript/sync")
         assert resp.status_code == 200
@@ -112,6 +116,17 @@ def test_sync_feeds_the_pipeline(tmp_path: Path) -> None:
         assert jobs, "no job appeared"
         assert jobs[0]["event"] == "Test Event"
         assert len(jobs[0]["files"]) == 1
+
+        def finished() -> dict[str, Any] | None:
+            snap = client.get("/memory/descript").json()
+            return snap if snap["last_round"] and snap["progress"] is None else None
+
+        snap = _wait_for(finished)
+        assert snap, "the round did not finish"
+        last = snap["last_round"]
+        assert last["exported"] == 1
+        assert last["jobs"] == [jobs[0]["id"]]
+        assert snap["progress"] is None
 
 
 def test_cross_site_is_refused(tmp_path: Path) -> None:
@@ -174,7 +189,12 @@ def test_folders_refresh_get_put(tmp_path: Path) -> None:
         assert clips["selected"] is True
         assert clips["inherited"] is False
         assert clips["watched"] is True
-        assert client.get("/memory/descript/folders").json() == body
+        # The PUT wakes a round that may change counts; compare only what it cannot.
+        again = client.get("/memory/descript/folders").json()
+        assert again["watched"] == body["watched"]
+        assert again["selection_made"] is True
+        again_clips = {row["path"]: row for row in again["folders"]}["01 Raw/Clips"]
+        assert again_clips["selected"] is True and again_clips["watched"] is True
 
         manifest = json.loads((tmp_path / "data" / "descript_sync.json").read_text("utf-8"))
         assert manifest["watched_folders"] == ["01 Raw", "01 Raw/Clips"]

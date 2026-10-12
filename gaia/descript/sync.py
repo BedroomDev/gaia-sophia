@@ -26,6 +26,9 @@ memory pipeline.  What it saw and decided lives in ``data/descript_sync.json``.
 * Every listing without ``updated_after`` rebuilds the folder index
   (``SyncManifest.folders``).  While ``descript_require_selection`` is on and
   no selection is saved, a round only refreshes that index and exports nothing.
+* While a round runs, ``DescriptSyncer.progress`` says what it is doing;
+  ``SyncManifest.last_round`` keeps what the last round did (also a failed or
+  waiting one).
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ import logging
 import os
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -76,6 +79,9 @@ MANIFEST_FILE = "descript_sync.json"
 INBOX_SUBDIR = "descript"
 SOURCE = "descript"
 CURSOR_OVERLAP_S = 120
+#: Shortest wait after a 429; doubled per further 429 in a row, up to 2**4 times.
+MIN_RATE_LIMIT_WAIT_S = 60.0
+MAX_RATE_LIMIT_DOUBLINGS = 4
 INITIAL_DELAY_S = 20.0
 MAX_ENTRIES_SHOWN = 20
 TASK_NAME = "gaia-descript-sync"
@@ -166,6 +172,8 @@ class SyncManifest(BaseModel):
     folders: dict[str, int] = {}
     folders_refreshed_at: str = ""
     projects: dict[str, ProjectEntry] = {}
+    #: What the last round did (:func:`round_summary`); ``None`` before the first.
+    last_round: dict[str, Any] | None = None
 
 
 @dataclass
@@ -180,6 +188,7 @@ class SyncRound:
     skipped: int = 0
     duplicates: int = 0
     waiting: bool = False
+    calls: int = 0
     errors: list[str] = field(default_factory=list)
     jobs: list[str] = field(default_factory=list)
 
@@ -373,6 +382,17 @@ def _unlink(path: Path) -> None:
         path.unlink()
 
 
+def round_summary(rnd: SyncRound, started: str, finished: str) -> dict[str, Any]:
+    """``last_round``: the round's counters plus when it ran and how long."""
+    try:
+        duration_s = round(
+            max((_parse_time(finished) - _parse_time(started)).total_seconds(), 0.0), 1
+        )
+    except ValueError:
+        duration_s = 0.0
+    return {**asdict(rnd), "started": started, "finished": finished, "duration_s": duration_s}
+
+
 # ------------------------------------------------------------------ syncer
 
 
@@ -401,11 +421,17 @@ class DescriptSyncer:
         self._full_requested = False
         self._forced: list[tuple[str, str]] = []
         self._retry_not_before: float = 0.0
+        self._rate_limit_strikes = 0
+        self._last_call: float | None = None
+        #: The round whose API calls the pacer counts; ``None`` outside the round body.
+        self._current: SyncRound | None = None
         self._task: asyncio.Task[None] | None = None
         self._dropped: list[str] = []
         self.state = SYNC_IDLE
         self.initial_delay_s = INITIAL_DELAY_S
         self.next_sync = ""
+        #: What the running round is doing (for the /memory page); ``None`` between rounds.
+        self.progress: dict[str, Any] | None = None
 
     # ------------------------------------------------------------ manifest
 
@@ -455,6 +481,12 @@ class DescriptSyncer:
     async def start(self) -> None:
         self.load()
         if self._task is None or self._task.done():
+            if self._poll_seconds() is not None:  # the first look comes after the delay
+                self.next_sync = (
+                    (self._now() + timedelta(seconds=self.initial_delay_s))
+                    .astimezone(UTC)
+                    .isoformat(timespec="seconds")
+                )
             self._task = asyncio.create_task(self._run(), name=TASK_NAME)
 
     async def stop(self) -> None:
@@ -521,6 +553,43 @@ class DescriptSyncer:
         self.manifest.folders = {path: counts[path] for path in sorted(counts, key=folder_sort_key)}
         self.manifest.folders_refreshed_at = self._iso_now()
 
+    async def _pace(self, rnd: SyncRound | None = None) -> None:
+        """Wait until ``descript_min_call_interval_s`` has passed since the last API call."""
+        interval = float(self.settings.descript_min_call_interval_s or 0)
+        if self._last_call is not None and interval > 0:
+            rest = interval - (time.monotonic() - self._last_call)
+            if rest > 0:
+                await asyncio.sleep(rest)
+        self._last_call = time.monotonic()
+        if rnd is not None:
+            rnd.calls += 1
+            self._progress(rnd, calls=rnd.calls)
+
+    async def _pace_hook(self) -> None:
+        """``before_request`` of a client that paces each HTTP request itself."""
+        await self._pace(self._current)
+
+    def _client_paces(self) -> bool:
+        """Hand the pacer to the client if it takes one (the fake does not)."""
+        if not hasattr(self.client, "before_request"):
+            return False
+        self.client.before_request = self._pace_hook
+        return True
+
+    async def _pace_call(self, rnd: SyncRound | None = None) -> None:
+        """Pace one API call here, unless the client paces every request itself."""
+        if not self._client_paces():
+            await self._pace(rnd)
+
+    def _rate_limit_wait(self, retry_after_s: float | None) -> float:
+        """Seconds to wait after this 429: doubled per 429 in a row."""
+        self._rate_limit_strikes += 1
+        base = max(
+            retry_after_s if retry_after_s is not None else DEFAULT_RETRY_AFTER_S,
+            MIN_RATE_LIMIT_WAIT_S,
+        )
+        return base * 2 ** min(self._rate_limit_strikes - 1, MAX_RATE_LIMIT_DOUBLINGS)
+
     async def refresh_folders(self) -> bool:
         """List the drive and rebuild only the folder index; ``False`` while a round runs."""
         if self._lock.locked():
@@ -530,9 +599,18 @@ class DescriptSyncer:
             raise DescriptRateLimited(RATE_LIMITED_WAITING, retry_after_s=rest)
         async with self._lock:
             try:
+                await self._pace_call()
                 projects = await self.client.list_projects(sort="updated_at", direction="asc")
             except DescriptAuthError:
                 self.manifest.last_error = UNAUTHORIZED_ERROR
+                await self._asave()
+                raise
+            except DescriptRateLimited as exc:
+                wait_s = self._rate_limit_wait(exc.retry_after_s)
+                self._retry_not_before = time.monotonic() + wait_s
+                self.manifest.last_error = (
+                    f"rate limited by Descript, trying again in {int(wait_s)} s"
+                )
                 await self._asave()
                 raise
             except DescriptError as exc:
@@ -581,12 +659,12 @@ class DescriptSyncer:
             full = self._full_requested
             self._full_requested = False
             try:
-                await self.sync(full=full)
+                if await self.sync(full=full) is None:
+                    self._set_next_sync()  # a round was running; look again a poll later
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("descript sync round failed")
-            self._set_next_sync()
 
     # ------------------------------------------------------------- the round
 
@@ -597,15 +675,46 @@ class DescriptSyncer:
         async with self._lock:
             self.state = SYNC_RUNNING
             rnd = SyncRound(full=full)
+            started = self._iso_now()
+            self.progress = {
+                "phase": "listing",
+                "started": started,
+                "project": "",
+                "composition": "",
+                "exported": 0,
+                "max": self.settings.descript_max_per_sync,
+                "seen": 0,
+                "unchanged": 0,
+                "skipped": 0,
+                "duplicates": 0,
+                "errors": 0,
+                "files": 0,
+                "calls": 0,
+            }
             self._dropped = []
-            if self.reconcile(save=False):
-                await self._asave()
+            try:
+                if self.reconcile(save=False):
+                    await self._asave()
+            except BaseException:
+                self.state = SYNC_ERROR
+                self.progress = None
+                self._set_next_sync()
+                raise
             if time.monotonic() < self._retry_not_before:
                 rnd.errors.append(RATE_LIMITED_WAITING)
-                self.state = SYNC_ERROR
+                self.manifest.last_round = round_summary(rnd, started, self._iso_now())
+                try:
+                    await self._asave()
+                finally:
+                    self.state = SYNC_ERROR
+                    self.progress = None
+                    self._set_next_sync()
                 return rnd
             batches: dict[str, _Batch] = {}
             ok = False
+            limited = False
+            self._current = rnd
+            self._client_paces()
             try:
                 await self._round(rnd, batches)
                 ok = True
@@ -613,9 +722,8 @@ class DescriptSyncer:
                 logger.warning("descript sync: the key was refused")
                 self.manifest.last_error = UNAUTHORIZED_ERROR
             except DescriptRateLimited as exc:
-                wait_s = (
-                    exc.retry_after_s if exc.retry_after_s is not None else DEFAULT_RETRY_AFTER_S
-                )
+                limited = True
+                wait_s = self._rate_limit_wait(exc.retry_after_s)
                 self._retry_not_before = time.monotonic() + wait_s
                 self.manifest.last_error = (
                     f"rate limited by Descript, trying again in {int(wait_s)} s"
@@ -628,21 +736,50 @@ class DescriptSyncer:
                 self.manifest.last_error = f"sync failed: {exc}"
                 raise
             finally:
-                self._submit(rnd, batches)
-                self._ingest_dropped(rnd)
-                if ok:
-                    stamp = self._iso_now()
-                    self.manifest.last_sync = stamp
-                    if full:
-                        self.manifest.last_full = stamp
-                    self.manifest.last_error = ""
-                    self.state = SYNC_IDLE
-                else:
-                    self.state = SYNC_ERROR
-                    if self.manifest.last_error:
+                final_state = SYNC_ERROR
+                try:
+                    if not limited:
+                        self._rate_limit_strikes = 0
+                    self._progress(
+                        rnd,
+                        phase="submitting",
+                        project="",
+                        composition="",
+                        files=sum(len(b.files) for b in batches.values()),
+                    )
+                    self._submit(rnd, batches)
+                    self._ingest_dropped(rnd)
+                    if ok:
+                        stamp = self._iso_now()
+                        self.manifest.last_sync = stamp
+                        if full:
+                            self.manifest.last_full = stamp
+                        self.manifest.last_error = ""
+                        final_state = SYNC_IDLE
+                    elif self.manifest.last_error:
                         rnd.errors.append(self.manifest.last_error)
-                await self._asave()
+                    self.manifest.last_round = round_summary(rnd, started, self._iso_now())
+                    await self._asave()
+                finally:
+                    self._current = None
+                    self.state = final_state
+                    self.progress = None
+                    self._set_next_sync()
             return rnd
+
+    def _progress(self, rnd: SyncRound, **changes: Any) -> None:
+        """Mirror the round's counters into :attr:`progress` and apply ``changes``."""
+        if self.progress is None:
+            return
+        self.progress.update(
+            seen=rnd.seen,
+            unchanged=rnd.unchanged,
+            exported=rnd.exported,
+            skipped=rnd.skipped,
+            duplicates=rnd.duplicates,
+            errors=len(rnd.errors),
+        )
+        self.progress.update(changes)
 
     async def _round(self, rnd: SyncRound, batches: dict[str, _Batch]) -> None:
         settings = self.settings
@@ -654,9 +791,11 @@ class DescriptSyncer:
         if not rnd.full and self.manifest.cursor:
             cursor = _parse_time(self.manifest.cursor)
             updated_after = _iso_z(cursor - timedelta(seconds=CURSOR_OVERLAP_S))
+        await self._pace_call(rnd)
         projects = await self.client.list_projects(
             updated_after=updated_after, sort="updated_at", direction="asc"
         )
+        self._progress(rnd, phase="scanning")
         if updated_after is None:
             self._index_folders(projects)
         if not self.may_export():
@@ -679,6 +818,7 @@ class DescriptSyncer:
             if rnd.exported >= settings.descript_max_per_sync:
                 break
             rnd.seen += 1
+            self._progress(rnd, phase="scanning", project="", composition="")
             entry = self.manifest.projects.get(project.id)
             if (
                 entry is not None
@@ -719,6 +859,7 @@ class DescriptSyncer:
         queued; the project's ``updated_at`` then stays old, so it comes again.
         """
         settings = self.settings
+        await self._pace_call(rnd)
         detail = await self.client.get_project(project.id)
         event = event_for(project.name, project.folder_path, folders, mapping)
         entry = self.manifest.projects.get(project.id)
@@ -751,7 +892,9 @@ class DescriptSyncer:
             centry.name = composition.name
             centry.duration_s = round(float(composition.duration or 0.0), 1)
             centry.title = title_for(project, composition, count)
+            self._progress(rnd, phase="reading", project=project.name, composition=composition.name)
             try:
+                await self._pace_call(rnd)
                 text = await self.client.export_transcript(project.id, composition.id)
             except (DescriptAuthError, DescriptRateLimited):
                 raise
@@ -810,7 +953,9 @@ class DescriptSyncer:
         )
         composition = Composition(id=composition_id, name=centry.name, duration=centry.duration_s)
         count = max(len(entry.compositions), 1)
+        self._progress(rnd, phase="reading", project=entry.name, composition=centry.name)
         try:
+            await self._pace_call(rnd)
             text = await self.client.export_transcript(project_id, composition_id)
         except (DescriptAuthError, DescriptRateLimited):
             raise
@@ -998,6 +1143,8 @@ class DescriptSyncer:
             "last_full": self.manifest.last_full,
             "last_error": self.manifest.last_error,
             "next_sync": self.next_sync,
+            "progress": dict(self.progress) if self.progress is not None else None,
+            "last_round": self.manifest.last_round,
             "poll_minutes": self.settings.descript_poll_minutes,
             "folders": self.watched(),
             "selection_made": self.selection_made,
