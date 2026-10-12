@@ -100,6 +100,7 @@ NOT_CONFIGURED_SNAPSHOT: dict[str, Any] = {
         "limited_at": "",
         "strikes": 0,
         "limit_per_hour": 1000,
+        "window_limit": None,
         "interval_s": 0.0,
         "calls_last_hour": 0,
     },

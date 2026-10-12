@@ -478,7 +478,7 @@ function renderProgress(d) {
   descriptCounts.textContent =
     `${p.exported ?? 0} of ${p.max ?? 0} exported this round · seen ${p.seen ?? 0} · unchanged ${p.unchanged ?? 0} · ` +
     `skipped ${p.skipped ?? 0} · duplicates ${p.duplicates ?? 0} · errors ${p.errors ?? 0} · ` +
-    `${p.calls ?? 0} calls (limit ${RATE_LIMIT_PER_HOUR}/h)`;
+    `${p.calls ?? 0} calls (limit ${descriptRateLimit?.window_limit ?? '~11'}/min, ${RATE_LIMIT_PER_HOUR}/h)`;
 }
 
 function renderLastRound(r) {
@@ -526,9 +526,9 @@ function renderRate() {
         : `Descript asked us to slow down · retrying in ${mmss(ms)}`,
     );
     if (r.consumed != null && r.remaining != null) {
-      parts.push(`${r.consumed} used, ${r.remaining} left of ${limit} this hour`);
+      parts.push(`${r.consumed} used, ${r.remaining} left in this window (limit ${r.window_limit ?? '~11'}/min, ${limit}/h)`);
     } else if (r.remaining != null) {
-      parts.push(`${r.remaining} left of ${limit} this hour`);
+      parts.push(`${r.remaining} left in this window (limit ${r.window_limit ?? '~11'}/min, ${limit}/h)`);
     }
   }
   if (r && r.calls_last_hour > 0) parts.push(`${r.calls_last_hour} calls in the last hour (limit ${limit})`);

@@ -1360,14 +1360,34 @@ async def test_a_rate_limit_waits_exactly_retry_after_and_shows(
     assert rate["retry_after_s"] == 14 and rate["strikes"] == 1
     assert rate["remaining"] == 0 and rate["consumed"] == 1000
     assert rate["limit_per_hour"] == DESCRIPT_LIMIT_PER_HOUR == 1000
+    assert rate["window_limit"] == 1000
     assert rate["calls_last_hour"] == 0  # the fake fails at status, before a paced call
     assert syncer.next_sync == rate["retry_at"]
     assert syncer.manifest.last_error == (
-        "rate limited by Descript — retrying in 14 s, 0 of 1000 requests left this hour"
+        "rate limited by Descript — retrying in 14 s, "
+        "1000 used, 0 left in Descript's current window"
     )
     clock[0] += 14.5
     assert syncer.snapshot()["rate_limit"]["limited"] is False
     assert syncer.snapshot()["rate_limit"]["retry_at"] == ""
+
+
+async def test_the_window_limit_is_what_the_last_429_showed(settings: Settings) -> None:
+    syncer, client, _ = make(settings, [project("p1", "A")], {})
+    assert syncer.snapshot()["rate_limit"]["window_limit"] is None
+    client.fail = DescriptRateLimited(
+        "slow down", status=429, retry_after_s=20, remaining=0, consumed=11
+    )
+    await syncer.sync(full=True)
+    assert syncer.snapshot()["rate_limit"]["window_limit"] == 11
+    assert syncer.manifest.last_error == (
+        "rate limited by Descript — retrying in 20 s, 11 used, 0 left in Descript's current window"
+    )
+    syncer._retry_not_before = 0.0
+    client.fail = DescriptRateLimited("slow down", status=429, retry_after_s=20)
+    await syncer.sync(full=True)
+    assert syncer.snapshot()["rate_limit"]["window_limit"] is None
+    assert syncer.manifest.last_error.endswith("retrying in 40 s")  # limited again: doubled
 
 
 async def test_a_429_without_header_doubles_from_the_default(settings: Settings) -> None:
@@ -1597,3 +1617,7 @@ async def test_a_rate_limited_folder_refresh_only_retimes_the_loop(settings: Set
         assert len(calls(client, "status")) == 1  # the round after the wait
     finally:
         await syncer.stop()
+
+
+def test_the_default_pace_stays_under_descripts_short_window() -> None:
+    assert Settings.model_fields["descript_min_call_interval_s"].default == 6.0

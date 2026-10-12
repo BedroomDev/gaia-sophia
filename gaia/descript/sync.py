@@ -409,6 +409,8 @@ def rate_limit_defaults(interval_s: float = 0.0) -> dict[str, Any]:
         "limited_at": "",
         "strikes": 0,
         "limit_per_hour": DESCRIPT_LIMIT_PER_HOUR,
+        #: The window size the last 429 showed (``consumed + remaining``), else None.
+        "window_limit": None,
         "interval_s": interval_s,
         "calls_last_hour": 0,
     }
@@ -665,12 +667,17 @@ class DescriptSyncer:
             retry_after_s=round(wait_s, 1),
             remaining=remaining,
             consumed=consumed,
+            window_limit=(
+                consumed + remaining if consumed is not None and remaining is not None else None
+            ),
             limited_at=now.astimezone(UTC).isoformat(timespec="seconds"),
             strikes=self._rate_limit_strikes,
         )
         message = f"rate limited by Descript — retrying in {int(wait_s)} s"
-        if remaining is not None:
-            message += f", {remaining} of {DESCRIPT_LIMIT_PER_HOUR} requests left this hour"
+        if consumed is not None and remaining is not None:
+            message += f", {consumed} used, {remaining} left in Descript's current window"
+        elif remaining is not None:
+            message += f", {remaining} left in Descript's current window"
         self.manifest.last_error = message
         return wait_s
 
