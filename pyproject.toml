@@ -18,6 +18,7 @@ dependencies = [
     "python-dotenv",
     "sounddevice>=0.5.6",
     "webrtcvad-wheels>=2.0.14",
+    "python-multipart>=0.0.32",
 ]
 
 [project.optional-dependencies]

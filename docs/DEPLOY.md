@@ -116,7 +116,7 @@ the user is `GAIA_BASIC_AUTH_USER` (default `gaia`).
 - **Protected:** every page, `/dashboard/*` including the controls
   (`POST /dashboard/control/set_scene`, `/set_sphere`, `/voice`), `/health`,
   `/heartbeat`, `/heartbeat/stream`, `/events`, `/docs`, `/static/*`, `/talk`,
-  `/talk/status` and the WebSocket `/talk/ws`. The WebSocket handshake carries
+  `/talk/status`, `/memory*` and the WebSocket `/talk/ws`. The WebSocket handshake carries
   the session cookie, so the login on the page is enough; without it the
   upgrade is refused with 403.
 - **Not behind the login, on purpose:**
@@ -134,6 +134,17 @@ the user is `GAIA_BASIC_AUTH_USER` (default `gaia`).
   came over https) so that the live feed and the control calls authenticate in
   every browser, iPad Safari included. Changing the password invalidates all
   cookies: everyone has to sign in again.
+- **Memory login.** `GAIA_MEMORY_PASSWORD` switches on a second Basic login,
+  user `GAIA_MEMORY_USER` (default `lucian`), for the person who fills her
+  memory. It opens only `/memory`, `/memory/*` and `/static/memory/*` and sets
+  the cookie `gaia_memory` (HttpOnly, 30 days); `/dashboard` and everything else
+  still answer 401 to it. The `gaia` login keeps opening everything, `/memory`
+  included. Changing the password invalidates the cookie.
+- **Upload link.** `GAIA_UPLOAD_TOKEN` is the alternative to that login.
+  `https://<domain>/memory?key=<token>` sets the same cookie and opens the same
+  paths. The token shows up in the proxy and app access logs (Traefik, uvicorn)
+  and the browser history of the first request, which is why the memory login
+  is the standard way. Changing the token makes every link invalid.
 - **Fail closed.** The image sets `GAIA_REQUIRE_BASIC_AUTH=true`. Without
   `GAIA_BASIC_AUTH_PASSWORD` the server logs
   `refusing to start` and exits with code 2, so a deployment is never open to
@@ -149,6 +160,15 @@ the user is `GAIA_BASIC_AUTH_USER` (default `gaia`).
 The repository contains no transcripts and no index. A fresh volume is fine:
 she starts without memories and `/health` shows `"chunks": 0`. To give her
 memories, copy the knowledge files into the volume and index them.
+
+**From the browser (no SSH).** Set `GAIA_MEMORY_PASSWORD` and open
+`https://<domain>/memory` with the user `lucian` (or set `GAIA_UPLOAD_TOKEN`
+and open `https://<domain>/memory?key=<token>`). Upload transcripts (and, with
+`GAIA_ELEVENLABS_API_KEY`, recordings) with their event, date and speakers; the
+server transcribes, prepares and indexes them as one background job and the
+page shows its progress. No restart is needed. Large recordings need a reverse
+proxy without a small body limit (Coolify/Traefik has none by default), and the
+limits `GAIA_UPLOAD_MAX_FILE_MB` (512) and `GAIA_UPLOAD_MAX_FILES` (20) apply.
 
 **With SSH access to the server.** On the machine that has the knowledge:
 
@@ -185,8 +205,11 @@ gaia-ingest status
 
 `gaia-ingest ingest --overview` additionally rebuilds `CURRENT.md` and
 `INDEX.md`; use it only with `GAIA_OPENROUTER_API_KEY` set and when those two
-files should be regenerated. Afterwards press **Restart** in Coolify so the
-server opens the updated index.
+files should be regenerated. After an ingest from the terminal, press
+**Restart** in Coolify: it is another process, so the running server sees the
+new vectors at once but rebuilds its keyword index only within 30 s and only
+if the chunk count changed; a restart is the safe way. Uploads through
+`/memory` do not need this.
 
 New recordings or transcripts can be processed on the server as well, with
 `gaia-transcribe` (needs `GAIA_ELEVENLABS_API_KEY`) and `gaia-prep` (needs
@@ -201,6 +224,8 @@ In the browser:
 3. Click a scene. The scene name appears in the panel and both tabs change
    within about 2 seconds.
 4. Change the colour or the effect. The sphere follows.
+5. Open `/memory?key=<token>` in a private window: the page opens without the
+   login prompt; `/dashboard` in the same window still asks for it.
 
 With the script (needs `curl`, `grep`, `sed`; runs under macOS bash 3.2 and
 Linux):

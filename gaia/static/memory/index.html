@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Gaia Sophia — her memory</title>
+  <link rel="stylesheet" href="/static/memory/memory.css">
+</head>
+<body>
+  <main class="memory-page">
+    <header>
+      <h1>Feed Gaia's memory</h1>
+      <p id="status-line">Loading…</p>
+    </header>
+
+    <section id="upload-panel" class="panel">
+      <h2>Give her something to read</h2>
+      <form id="upload-form" autocomplete="off">
+        <div class="fields">
+          <label class="field wide">
+            <span>Event / gathering</span>
+            <input type="text" name="event" id="event" required>
+          </label>
+          <label class="field">
+            <span>Date</span>
+            <input type="date" name="date" id="date">
+          </label>
+          <label class="field">
+            <span>Location</span>
+            <input type="text" name="location" id="location">
+          </label>
+          <label class="field wide">
+            <span>Speakers</span>
+            <input type="text" name="speakers" id="speakers" placeholder="Anna, Ben">
+          </label>
+          <label class="field">
+            <span>Language</span>
+            <select name="language" id="language">
+              <option value="">Detect / unknown</option>
+              <option value="en">English</option>
+              <option value="de">German</option>
+              <option value="fr">French</option>
+              <option value="es">Spanish</option>
+              <option value="it">Italian</option>
+              <option value="nl">Dutch</option>
+              <option value="pt">Portuguese</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Session label (optional)</span>
+            <input type="text" name="session" id="session">
+          </label>
+        </div>
+
+        <div id="dropzone" tabindex="0" role="button" aria-label="Choose transcript files">
+          <p>Drop transcripts here or click to choose</p>
+          <input type="file" id="file-input" multiple hidden>
+        </div>
+        <ul id="file-list"></ul>
+        <p id="accepted-types" class="hint"></p>
+
+        <div class="actions">
+          <button type="submit" id="upload-button" class="primary" disabled>Send to Gaia</button>
+          <progress id="upload-progress" max="100" value="0" hidden></progress>
+        </div>
+        <p id="upload-message" class="message" aria-live="polite"></p>
+      </form>
+    </section>
+
+    <section id="jobs-panel" class="panel">
+      <h2>What is happening</h2>
+      <ul id="jobs"></ul>
+    </section>
+
+    <section id="memory-panel" class="panel">
+      <h2>What she remembers</h2>
+      <p id="memory-summary" class="hint"></p>
+      <p id="inbox-note" class="hint" hidden></p>
+      <div id="memory"></div>
+    </section>
+
+    <footer>
+      <a href="/dashboard" id="dashboard-link" hidden>dashboard</a>
+    </footer>
+  </main>
+  <script type="module" src="/static/memory/memory.js"></script>
+</body>
+</html>

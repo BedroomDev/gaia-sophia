@@ -1,0 +1,431 @@
+/* /memory — upload transcripts into Gaia's memory, watch the jobs, see what she remembers. */
+
+const STATUS_URL = '/memory/status';
+const UPLOAD_URL = '/memory/upload';
+const JOBS_URL = '/memory/jobs';
+const SESSIONS_URL = '/memory/sessions';
+const POLL_ACTIVE_MS = 3000;
+const POLL_IDLE_MS = 30000;
+const MIB = 1024 * 1024;
+
+const $ = (id) => document.getElementById(id);
+const statusLine = $('status-line');
+const uploadPanel = $('upload-panel');
+const form = $('upload-form');
+const dropzone = $('dropzone');
+const fileInput = $('file-input');
+const fileList = $('file-list');
+const acceptedTypes = $('accepted-types');
+const uploadButton = $('upload-button');
+const progress = $('upload-progress');
+const message = $('upload-message');
+const jobsEl = $('jobs');
+const memorySummary = $('memory-summary');
+const inboxNote = $('inbox-note');
+const memoryEl = $('memory');
+const dashboardLink = $('dashboard-link');
+
+let status = null;
+let files = [];
+let uploading = false;
+let jobStates = new Map();
+let pollTimer = null;
+
+// The key only gets us in; do not leave it in the address bar.
+try {
+  if (new URL(location.href).searchParams.has('key')) history.replaceState(null, '', '/memory');
+} catch (_) { /* ignore */ }
+
+/* ---------- helpers ---------- */
+
+function formatBytes(n) {
+  if (!Number.isFinite(n)) return '';
+  if (n < 1024) return `${n} B`;
+  if (n < MIB) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / MIB).toFixed(1)} MiB`;
+}
+
+function formatWhen(iso) {
+  if (!iso) return '';
+  const d = new Date(typeof iso === 'number' ? iso * 1000 : iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  if (className) node.className = className;
+  return node;
+}
+
+function setMessage(text, isError = false) {
+  message.textContent = text || '';
+  message.classList.toggle('is-error', Boolean(isError));
+}
+
+function suffixOf(name) {
+  const i = name.lastIndexOf('.');
+  return i < 0 ? '' : name.slice(i).toLowerCase();
+}
+
+async function getJson(url) {
+  const res = await fetch(url, { credentials: 'same-origin' });
+  if (res.status === 401) throw new Error('Your link has expired — ask for a new one.');
+  if (!res.ok) throw new Error(`${url} answered ${res.status}`);
+  return res.json();
+}
+
+/* ---------- status ---------- */
+
+function allowedSuffixes() {
+  if (!status) return [];
+  const list = [...(status.text_suffixes || [])];
+  if (status.media) list.push(...(status.media_suffixes || []));
+  return list.map((s) => s.toLowerCase());
+}
+
+function renderStatus() {
+  if (!status) return;
+  const passages = (status.knowledge && status.knowledge.chunks) || 0;
+  const on = (v) => (v ? 'on' : 'off');
+  statusLine.textContent = `She remembers ${passages} passages. Transcription: ${on(status.media)}. Summaries: ${on(status.distill)}.`;
+  const types = allowedSuffixes().join(' ');
+  acceptedTypes.textContent = `Accepted: ${types || 'none'} · up to ${status.max_file_mb} MiB each · up to ${status.max_files} files at a time.`;
+  const off = status.enabled === false;
+  uploadPanel.classList.toggle('is-disabled', off);
+  if (off) {
+    setMessage('Her memory is not available on this server.', true);
+    uploadButton.disabled = true;
+  } else {
+    uploadButton.disabled = uploading || files.length === 0;
+  }
+}
+
+async function loadStatus() {
+  try {
+    status = await getJson(STATUS_URL);
+    renderStatus();
+  } catch (err) {
+    statusLine.textContent = err.message;
+  }
+}
+
+/* ---------- files ---------- */
+
+function renderFiles() {
+  fileList.replaceChildren();
+  files.forEach((file, i) => {
+    const li = el('li');
+    li.append(el('span', file.name, 'name'), el('span', formatBytes(file.size), 'size'));
+    const remove = el('button', 'Remove', 'small');
+    remove.type = 'button';
+    remove.addEventListener('click', () => {
+      files.splice(i, 1);
+      renderFiles();
+    });
+    li.append(remove);
+    fileList.append(li);
+  });
+  uploadButton.disabled = uploading || files.length === 0 || (status && status.enabled === false);
+}
+
+function addFiles(incoming) {
+  const rejected = [];
+  const allowed = allowedSuffixes();
+  const maxBytes = status ? status.max_file_mb * MIB : Infinity;
+  const maxFiles = status ? status.max_files : Infinity;
+  for (const file of incoming) {
+    if (status && !allowed.includes(suffixOf(file.name))) {
+      rejected.push(`${file.name}: file type not accepted`);
+    } else if (file.size > maxBytes) {
+      rejected.push(`${file.name}: larger than ${status.max_file_mb} MiB`);
+    } else if (files.length >= maxFiles) {
+      rejected.push(`${file.name}: no more than ${maxFiles} files at a time`);
+    } else if (files.some((f) => f.name === file.name && f.size === file.size)) {
+      rejected.push(`${file.name}: already in the list`);
+    } else {
+      files.push(file);
+    }
+  }
+  renderFiles();
+  setMessage(rejected.length ? `Not added:\n${rejected.join('\n')}` : '', rejected.length > 0);
+}
+
+dropzone.addEventListener('click', () => fileInput.click());
+dropzone.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    fileInput.click();
+  }
+});
+fileInput.addEventListener('change', () => {
+  addFiles([...fileInput.files]);
+  fileInput.value = '';
+});
+dropzone.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  dropzone.classList.add('is-over');
+});
+dropzone.addEventListener('dragleave', () => dropzone.classList.remove('is-over'));
+dropzone.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dropzone.classList.remove('is-over');
+  if (e.dataTransfer && e.dataTransfer.files) addFiles([...e.dataTransfer.files]);
+});
+// A file dropped beside the zone should not navigate away from the page.
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', (e) => e.preventDefault());
+
+/* ---------- upload ---------- */
+
+function setUploading(on) {
+  uploading = on;
+  progress.hidden = !on;
+  if (!on) progress.value = 0;
+  uploadButton.disabled = on || files.length === 0 || (status && status.enabled === false);
+}
+
+function detailOf(xhr) {
+  try {
+    const body = JSON.parse(xhr.responseText);
+    const d = body && body.detail;
+    if (typeof d === 'string') return d;
+    if (Array.isArray(d)) return d.map((x) => (x && x.msg) || String(x)).join('; ');
+  } catch (_) { /* not JSON */ }
+  return `The server answered ${xhr.status}.`;
+}
+
+form.addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (uploading || files.length === 0) return;
+  if (!form.reportValidity()) return;
+
+  const data = new FormData();
+  for (const key of ['event', 'date', 'location', 'speakers', 'language', 'session']) {
+    data.append(key, form.elements[key].value);
+  }
+  for (const file of files) data.append('files', file, file.name);
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', UPLOAD_URL);
+  xhr.withCredentials = true;
+  xhr.upload.onprogress = (ev) => {
+    if (ev.lengthComputable) progress.value = Math.round((ev.loaded / ev.total) * 100);
+  };
+  xhr.onload = () => {
+    setUploading(false);
+    if (xhr.status === 200) {
+      let body = {};
+      try { body = JSON.parse(xhr.responseText); } catch (_) { /* ignore */ }
+      const rejected = Array.isArray(body.rejected) ? body.rejected : [];
+      let text = 'Sent. She is reading…';
+      if (rejected.length) {
+        text += `\nNot accepted:\n${rejected.map((r) => `${r.name}: ${r.reason}`).join('\n')}`;
+      }
+      setMessage(text, false);
+      files = [];
+      renderFiles();
+      loadJobs();
+    } else if (xhr.status === 401) {
+      setMessage('Your link has expired — ask for a new one.', true);
+    } else {
+      setMessage(detailOf(xhr), true);
+    }
+  };
+  xhr.onerror = () => {
+    setUploading(false);
+    setMessage('The upload did not go through. Check your connection and try again.', true);
+  };
+  xhr.onabort = xhr.onerror;
+  setMessage('');
+  setUploading(true);
+  xhr.send(data);
+});
+
+/* ---------- jobs ---------- */
+
+function resultText(job) {
+  const parts = [];
+  const r = job.result || {};
+  if (r.ingest) {
+    const i = r.ingest;
+    parts.push(`added ${i.added ?? 0}, updated ${i.updated ?? 0}, ${i.chunks ?? i.passages ?? 0} passages`);
+  }
+  if (r.prep) {
+    const p = r.prep;
+    parts.push(`converted ${p.converted ?? 0}, duplicates ${p.duplicates ?? 0}, failed ${p.failed ?? 0}`);
+  }
+  return parts.join(' · ');
+}
+
+function renderJob(job) {
+  const li = el('li', null, 'job');
+  li.dataset.state = job.state || '';
+
+  const head = el('div', null, 'job-head');
+  head.append(
+    el('span', (job.event || (job.meta && job.meta.event)) || 'Untitled', 'job-event'),
+    el('span', formatWhen(job.created), 'job-when'),
+    el('span', job.state || '', 'badge'),
+  );
+  li.append(head);
+
+  if (job.step) li.append(el('p', job.step, 'job-step'));
+
+  if (Array.isArray(job.files) && job.files.length) {
+    const ul = el('ul', null, 'job-files');
+    for (const f of job.files) {
+      const parts = [f.name];
+      if (f.size !== undefined) parts.push(formatBytes(f.size));
+      if (f.action) parts.push(f.action);
+      const item = el('li', parts.join(' · '));
+      if (f.error) item.append(el('span', ` — ${f.error}`, 'err'));
+      ul.append(item);
+    }
+    li.append(ul);
+  }
+
+  const res = resultText(job);
+  if (res) li.append(el('p', res, 'job-result'));
+  if (job.error) li.append(el('p', job.error, 'job-error'));
+
+  if (job.state === 'failed' || job.state === 'aborted') {
+    const retry = el('button', 'Retry', 'small retry');
+    retry.type = 'button';
+    retry.addEventListener('click', () => retryJob(job.id, retry));
+    li.append(retry);
+  }
+
+  if (Array.isArray(job.log) && job.log.length) {
+    const details = el('details');
+    details.append(el('summary', 'Log'), el('pre', job.log.join('\n')));
+    li.append(details);
+  }
+  return li;
+}
+
+async function retryJob(id, button) {
+  button.disabled = true;
+  try {
+    const res = await fetch(`${JOBS_URL}/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+      credentials: 'same-origin',
+    });
+    if (res.status === 401) throw new Error('Your link has expired — ask for a new one.');
+    if (!res.ok) throw new Error(`Retry did not work (${res.status}).`);
+    setMessage('Trying again. She is reading…');
+    await loadJobs();
+  } catch (err) {
+    setMessage(err.message, true);
+    button.disabled = false;
+  }
+}
+
+function schedulePoll(active) {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(loadJobs, active ? POLL_ACTIVE_MS : POLL_IDLE_MS);
+}
+
+async function loadJobs() {
+  let active = false;
+  try {
+    const body = await getJson(JOBS_URL);
+    const jobs = Array.isArray(body.jobs) ? body.jobs : [];
+    jobsEl.replaceChildren(...jobs.map(renderJob));
+    let finished = false;
+    const next = new Map();
+    for (const job of jobs) {
+      next.set(job.id, job.state);
+      if (job.state === 'queued' || job.state === 'running') active = true;
+      if (job.state === 'done' && jobStates.has(job.id) && jobStates.get(job.id) !== 'done') finished = true;
+    }
+    jobStates = next;
+    if (finished) {
+      loadSessions();
+      loadStatus();
+    }
+  } catch (err) {
+    jobsEl.replaceChildren(el('li', err.message, 'job-error'));
+  }
+  schedulePoll(active);
+}
+
+/* ---------- memory ---------- */
+
+function renderSessions(body) {
+  const sessions = Array.isArray(body.sessions) ? body.sessions : [];
+  const events = Array.isArray(body.events) ? body.events : [];
+  const t = body.totals || {};
+  memorySummary.textContent =
+    `${t.sessions ?? sessions.length} sessions in ${events.length} events, ${t.words ?? 0} words, ${t.chunks ?? 0} passages`;
+
+  const pending = Array.isArray(body.pending) ? body.pending : [];
+  inboxNote.hidden = pending.length === 0;
+  inboxNote.textContent = `${pending.length} files waiting in the inbox`;
+
+  const groups = new Map();
+  for (const s of sessions) {
+    const key = s.event || 'Unsorted';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s);
+  }
+
+  const blocks = [];
+  for (const [name, list] of groups) {
+    const block = el('div');
+    const h3 = el('h3', name);
+    h3.append(el('span', ` · ${list.length}`, 'count'));
+    block.append(h3);
+
+    const table = el('table');
+    const headRow = el('tr');
+    [['Title', ''], ['Date', ''], ['Words', 'num'], ['Chunks', 'num'], ['Summary', '']].forEach(([label, cls]) => {
+      headRow.append(el('th', label, cls));
+    });
+    table.append(el('thead')).append(headRow);
+    const tbody = el('tbody');
+    for (const s of list) {
+      const tr = el('tr');
+      tr.append(
+        el('td', s.title || s.source, 'title'),
+        el('td', s.date || ''),
+        el('td', s.words ?? '', 'num'),
+        el('td', s.chunks ?? '', 'num'),
+        el('td', s.distilled ? '✓' : ''),
+      );
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    const wrap = el('div', null, 'table-wrap');
+    wrap.append(table);
+    block.append(wrap);
+    blocks.push(block);
+  }
+  memoryEl.replaceChildren(...blocks);
+}
+
+async function loadSessions() {
+  try {
+    renderSessions(await getJson(SESSIONS_URL));
+  } catch (err) {
+    memorySummary.textContent = err.message;
+  }
+}
+
+/* ---------- dashboard link ---------- */
+
+async function checkDashboard() {
+  try {
+    const res = await fetch('/dashboard/config', { credentials: 'same-origin' });
+    if (res.status === 200) dashboardLink.hidden = false;
+  } catch (_) { /* stay hidden */ }
+}
+
+/* ---------- start ---------- */
+
+renderFiles();
+loadStatus().then(renderFiles);
+loadJobs();
+loadSessions();
+checkDashboard();

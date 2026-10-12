@@ -51,6 +51,9 @@ class Runtime:
     #: The browser conversations (``/talk``), a
     #: :class:`~gaia.conversation.web.WebVoiceManager`; ``None`` if it could not be built.
     web_voice: Any | None = None
+    #: The background job behind ``/memory``, a
+    #: :class:`~gaia.rag.pipeline.PipelineRunner`; ``None`` without a knowledge store.
+    pipeline: Any | None = None
     #: Background warm-up tasks, referenced so they are not collected mid-run.
     _warm_tasks: set[Any] = field(default_factory=set, repr=False)
 
@@ -77,6 +80,25 @@ class Runtime:
         self._start_reflection_voice()
         await self._start_voice()
         self._warm_knowledge()
+        await self._start_pipeline()
+
+    async def _start_pipeline(self) -> None:
+        """Start the memory pipeline's worker; a failure only costs ``/memory``."""
+        if self.pipeline is None:
+            return
+        try:
+            await self.pipeline.start()
+        except Exception:
+            logger.exception("Could not start the memory pipeline")
+
+    async def _stop_pipeline(self) -> None:
+        """Stop the memory pipeline's worker; a failure is logged, never raised."""
+        if self.pipeline is None:
+            return
+        try:
+            await self.pipeline.stop()
+        except Exception:
+            logger.exception("Could not stop the memory pipeline")
 
     def _warm_knowledge(self) -> None:
         """Load the embedding model in the background so the first search is instant."""
@@ -102,6 +124,7 @@ class Runtime:
 
     async def stop(self) -> None:
         """Put it back to sleep. Safe to call without a preceding :meth:`start`."""
+        await self._stop_pipeline()
         await self.stop_web_voice()
         await self.stop_voice()
         await self._stop_heartbeat()
@@ -269,7 +292,21 @@ def build_runtime(settings: Settings) -> Runtime:
         heartbeat=engine,
     )
     runtime.web_voice = _build_web_voice(runtime)
+    runtime.pipeline = _build_pipeline(runtime)
     return runtime
+
+
+def _build_pipeline(runtime: Runtime) -> Any | None:
+    """Build the memory pipeline over the server's own store; without one ``/memory`` is off."""
+    if runtime.store is None or runtime.search is None:
+        return None
+    try:
+        from gaia.rag.pipeline import PipelineRunner, default_steps
+
+        return PipelineRunner(runtime.settings, default_steps(runtime.store, runtime.search))
+    except Exception:
+        logger.exception("Could not build the memory pipeline, continuing without it")
+        return None
 
 
 def _build_web_voice(runtime: Runtime) -> Any | None:

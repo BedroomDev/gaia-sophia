@@ -209,3 +209,7 @@ def test_the_calls_the_dashboard_makes_work_behind_the_login(tmp_path: Path) -> 
 
 def test_the_dashboard_links_the_talk_page(client: TestClient) -> None:
     assert 'href="/talk"' in client.get("/dashboard").text
+
+
+def test_the_dashboard_links_the_memory_page(client: TestClient) -> None:
+    assert 'href="/memory"' in client.get("/dashboard").text

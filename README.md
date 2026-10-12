@@ -123,9 +123,9 @@ The provider is `GAIA_WEB_SEARCH_PROVIDER`; today that is `openrouter` (the
 | `gaia/conversation/` | Her mind (`brain.py`, `memory.py`), ears (VAD, STT), voice (TTS, playback) and what she reads (`websearch.py`, `research.py`) |
 | `gaia/scenes/` | Scene models, the registry and the orchestrator |
 | `gaia/devices/` | Sphere (null, WLED, MQTT) and projection (null, OSC) drivers |
-| `gaia/rag/` | The knowledge pipeline: transcribe, prep, ingest, overview, eval, search |
+| `gaia/rag/` | The knowledge pipeline: transcribe, prep, ingest, overview, eval, search, `pipeline` (the background job behind `/memory`) |
 | `gaia/heartbeat/` | Vitals and the background behaviours that give her a pulse |
-| `gaia/static/` | `dashboard/`, `sphere/`, `projection/` and the `shared/` modules they use |
+| `gaia/static/` | `dashboard/`, `sphere/`, `projection/`, `memory/` and the `shared/` modules they use |
 | `scenes/*.yaml` | Scene definitions; a file overrides the builtin of the same name |
 | `knowledge/` | The knowledge base (see `knowledge/README.md`) |
 | `agent/` | `prompt.md` (persona) and the legacy ElevenLabs agent definition |
@@ -219,9 +219,9 @@ spoken conversation run `./run.sh` on a machine that has both. Set
 
 ## The pages
 
-All four are plain HTML and ES modules served by the server itself: no build
+All five are plain HTML and ES modules served by the server itself: no build
 step, no CDN. They read the live event stream (`/heartbeat/stream`) and need no
-secret. With `GAIA_BASIC_AUTH_PASSWORD` set, all four sit behind a login;
+secret. With `GAIA_BASIC_AUTH_PASSWORD` set, all five sit behind a login;
 without it they are open to anyone who can reach the port.
 
 | URL | What it is |
@@ -230,6 +230,7 @@ without it they are open to anyone who can reach the port.
 | `/sphere` | Full-screen view of the sphere, black background, for a spare screen or tablet |
 | `/projection` | Full-screen generative projection: scenes, subtitles, text and images |
 | `/talk` | Talk to her from a browser: microphone in, her voice out, sphere and projection alongside |
+| `/memory` | Feed her memory from a browser: upload transcripts and recordings, watch them being read, see what she remembers |
 
 ### `/dashboard`
 
@@ -306,6 +307,48 @@ OpenRouter key.
 - On iOS sound only starts after the tap, and the silent switch is respected:
   if she seems mute, check the switch.
 - The conversation is written to `knowledge/conversations/<date>_<hhmm>-web.md`.
+
+### `/memory`
+
+The page for whoever fills Gaia's memory, with no terminal needed. Pick the
+files, fill in what the upload is about (event, date, location, speakers,
+language, session label) and send it. The form is written to
+`knowledge/inbox/<event-slug>/<batch>/_meta.yaml` next to the files. Accepted
+are `.txt .md .docx .srt .vtt .json`; recordings (`.mp3 .m4a .wav .mp4` and
+the like) only when `GAIA_ELEVENLABS_API_KEY` is set.
+
+Each upload then becomes one background job in the server: `gaia-transcribe`
+(only if there are recordings), `gaia-prep --distill`, `gaia-ingest ingest
+--overview`, one after the other. The page shows its state: queued, running,
+done, failed or aborted. Summaries are written only with
+`GAIA_OPENROUTER_API_KEY` set. The running Gaia uses the new index at once:
+the keyword index is rebuilt inside the process, no restart.
+
+Access is by a simple login of its own: user `lucian` (`GAIA_MEMORY_USER`)
+and `GAIA_MEMORY_PASSWORD`; the browser asks once. That login sets the cookie
+`gaia_memory` (HttpOnly, 30 days) and opens only `/memory`, `/memory/*` and
+`/static/memory/*`; everything else still asks for the main login. Changing the
+password signs everyone out of the page.
+
+The alternative is a link token. Set `GAIA_UPLOAD_TOKEN` and hand out
+`https://<host>/memory?key=<token>`: the link sets the same cookie and opens
+the same paths. The token appears in the server and proxy logs and the browser
+history of the first request, which is why the login is the standard way; to
+revoke it, change the token, which invalidates every link. Without a memory
+password and without a token the page sits behind the normal login, which
+always opens it too.
+
+| setting | default | effect |
+| --- | --- | --- |
+| `GAIA_MEMORY_USER` | `lucian` | user of the `/memory` login |
+| `GAIA_MEMORY_PASSWORD` | empty | password of the `/memory` login; empty = off |
+| `GAIA_UPLOAD_TOKEN` | empty | token for the `/memory?key=` link |
+| `GAIA_UPLOAD_MAX_FILE_MB` | `512` | largest single file |
+| `GAIA_UPLOAD_MAX_FILES` | `20` | files per upload |
+
+A reverse proxy in front may have a body limit of its own (Coolify/Traefik
+has none by default). A restart during a job marks it `aborted`; press
+**Retry** on the page. Jobs are kept in `data/memory_jobs.json`.
 
 ## Voice
 
@@ -533,6 +576,8 @@ text, docx, srt ──> gaia-prep ──────┘            |
 
 Recordings enter through `gaia-transcribe`, text transcripts through
 `gaia-prep`; both write the same session files. Nothing runs automatically.
+Except from `/memory`: an upload there runs the steps as one background job in
+the server (see [`/memory`](#memory)).
 
 ### `gaia-transcribe` — audio and video to sessions
 
@@ -786,7 +831,9 @@ slightly. Matches can be narrowed by event, speaker, kind and date. Until the
 keyword index is ready, search is vector-only. A running server notices an
 ingest run by another process within about 30 s and rebuilds the keyword index
 in the background; the one blind spot is an outside change that leaves the
-chunk count the same, which is noticed only after a restart.
+chunk count the same, which is noticed only after a restart. An ingest started
+from `/memory` runs inside the server process and rebuilds the keyword index
+at once.
 
 | setting | default | effect |
 | --- | --- | --- |

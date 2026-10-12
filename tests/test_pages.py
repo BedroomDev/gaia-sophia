@@ -105,3 +105,16 @@ def test_sphere_page_follows_the_stream(client: TestClient) -> None:
     for event in ("sphere_changed", "scene_changed", "beat", "vitals", "session_state"):
         assert f"'{event}'" in script
     assert "/health" in script
+
+
+def test_memory_page_is_served_and_never_cached(client: TestClient) -> None:
+    response = client.get("/memory")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert "no-store" in response.headers["cache-control"]
+    assert "/static/memory/memory.js" in response.text
+    script = client.get("/static/memory/memory.js")
+    assert script.status_code == 200
+    assert "no-store" in script.headers["cache-control"]
+    for route in ("/memory/upload", "/memory/jobs", "/memory/sessions"):
+        assert route in script.text, route

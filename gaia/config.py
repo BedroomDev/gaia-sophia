@@ -33,6 +33,17 @@ class Settings(BaseSettings):
     basic_auth_password: str = ""
     #: Refuse to start without a Basic Auth password (the Docker image sets this).
     require_basic_auth: bool = False
+    #: Link access to /memory without the dashboard login (``/memory?key=<token>``);
+    #: empty = login only.
+    upload_token: str = ""
+    #: A second Basic-Auth login that opens only /memory, /memory/* and /static/memory/*;
+    #: empty password = off.
+    memory_user: str = "lucian"
+    memory_password: str = ""
+    #: Largest single file uploaded on /memory, in MiB.
+    upload_max_file_mb: int = 512
+    #: Most files per upload on /memory.
+    upload_max_files: int = 20
 
     # elevenlabs
     elevenlabs_api_key: str = ""
