@@ -384,3 +384,21 @@ async def test_a_second_upload_of_the_same_file_leaves_nothing_in_the_inbox(
     assert sorted(p.name for p in (knowledge / second).iterdir()) == ["_meta.yaml"]
     assert (knowledge / "raw" / second / "talk.txt").is_file()
     assert list_sessions(knowledge, None)["pending"] == []
+
+
+async def test_ingest_only_job_skips_prep(settings: Settings) -> None:
+    fake = FakeSteps()
+    runner = PipelineRunner(settings, fake.steps())
+    await runner.start()
+    try:
+        job = runner.submit_ingest_only("descript", "removed 1 session file(s)")
+        done = await wait_done(runner, job.id)
+        again = runner.retry(job.id)
+        await wait_done(runner, again.id)
+    finally:
+        await runner.stop()
+    assert done.state == STATE_DONE
+    assert done.files == [] and done.batch_dir == ""
+    assert done.meta[pipeline.INGEST_ONLY] is True
+    assert fake.names(job.id) == ["ingest", "overview"]
+    assert fake.names(again.id) == ["ingest", "overview"]

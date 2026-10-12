@@ -170,6 +170,23 @@ progress { flex: 1; min-width: 140px; height: 8px; accent-color: var(--listen); 
 }
 .job .retry { margin-top: 8px; }
 
+/* ---------- descript ---------- */
+
+#descript-entries { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+#descript-entries:empty::after { content: "Nothing synced yet."; color: var(--ink-faint); font-size: 0.9rem; }
+
+.entry { padding: 10px 12px; border: 1px solid var(--edge); background: var(--bg); }
+.entry .small { margin-top: 8px; }
+.entry[data-state="synced"] .badge { color: var(--listen); border-color: var(--listen); }
+.entry[data-state="queued"] .badge { color: var(--think); border-color: var(--think); }
+.entry[data-state="duplicate"] .badge,
+.entry[data-state="skipped"] .badge { color: var(--ink-faint); border-color: var(--ink-faint); }
+.entry[data-state="failed"] .badge,
+.entry[data-state="error"] .badge { color: var(--danger); border-color: var(--danger); }
+
+.job-warning { margin: 6px 0 0; color: var(--warn, #e0b341); font-size: 0.88rem; }
+.job-files .dup { color: var(--ink-faint); }
+
 /* ---------- memory ---------- */
 
 #memory { display: flex; flex-direction: column; gap: 16px; margin-top: 14px; }

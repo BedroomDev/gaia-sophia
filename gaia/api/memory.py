@@ -35,7 +35,7 @@ import yaml
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, Response
 from fastapi.routing import APIRoute
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from gaia.api import dashboard as dashboard_api
 from gaia.api import state as app_state
@@ -73,6 +73,30 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SUMMARY_RE = re.compile(r"^## Summary\s*$", re.M)
 
 UNAVAILABLE = "Her memory is not available on this server"
+DESCRIPT_UNAVAILABLE = "Descript is not configured on this server."
+SYNC_RUNNING = "A sync is already running."
+
+#: What ``GET /memory/descript`` answers without a Descript key.
+NOT_CONFIGURED_SNAPSHOT: dict[str, Any] = {
+    "configured": False,
+    "state": "not configured",
+    "running": False,
+    "drive": "",
+    "last_sync": "",
+    "last_full": "",
+    "last_error": "",
+    "next_sync": "",
+    "poll_minutes": 0,
+    "folders": [],
+    "projects": 0,
+    "counts": {},
+    "entries": [],
+}
+
+
+class ForceRequest(BaseModel):
+    project_id: str
+    composition_id: str
 
 
 # ----------------------------------------------------------------- helpers
@@ -218,6 +242,10 @@ class UploadRoute(APIRoute):
 
 def _pipeline(request: Request) -> Any | None:
     return app_state.get(request, "pipeline")
+
+
+def _descript(request: Request) -> Any | None:
+    return app_state.get(request, "descript")
 
 
 def _knowledge_dir(request: Request) -> Path:
@@ -398,6 +426,47 @@ async def retry_job(request: Request, job_id: str) -> dict[str, Any]:
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
     return {"job": job.model_dump()}
+
+
+@router.get("/memory/descript")
+async def descript_status(request: Request) -> dict[str, Any]:
+    """The state of the Descript sync, or a "not configured" placeholder."""
+    syncer = _descript(request)
+    if syncer is None:
+        return dict(NOT_CONFIGURED_SNAPSHOT)
+    return dict(syncer.snapshot())
+
+
+@router.post("/memory/descript/sync", dependencies=[Depends(verify_same_site)])
+async def descript_sync(request: Request) -> dict[str, Any]:
+    """Ask the sync for a full round now."""
+    syncer = _descript(request)
+    if syncer is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=DESCRIPT_UNAVAILABLE
+        )
+    if not syncer.request_sync(full=True):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=SYNC_RUNNING)
+    return {"started": True, **syncer.snapshot()}
+
+
+@router.post("/memory/descript/force", dependencies=[Depends(verify_same_site)])
+async def descript_force(request: Request, body: ForceRequest) -> dict[str, Any]:
+    """Export one known composition again, past the length and duplicate checks."""
+    syncer = _descript(request)
+    if syncer is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=DESCRIPT_UNAVAILABLE
+        )
+    entry = syncer.manifest.projects.get(body.project_id)
+    if entry is None or body.composition_id not in entry.compositions:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="There is no such composition in the sync manifest.",
+        )
+    if syncer.running or not syncer.force(body.project_id, body.composition_id):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=SYNC_RUNNING)
+    return {"started": True}
 
 
 @router.get("/memory/sessions")

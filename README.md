@@ -123,6 +123,7 @@ The provider is `GAIA_WEB_SEARCH_PROVIDER`; today that is `openrouter` (the
 | `gaia/conversation/` | Her mind (`brain.py`, `memory.py`), ears (VAD, STT), voice (TTS, playback) and what she reads (`websearch.py`, `research.py`) |
 | `gaia/scenes/` | Scene models, the registry and the orchestrator |
 | `gaia/devices/` | Sphere (null, WLED, MQTT) and projection (null, OSC) drivers |
+| `gaia/descript/` | Lucian's Descript drive → her memory: client, transcript normaliser, sync |
 | `gaia/rag/` | The knowledge pipeline: transcribe, prep, ingest, overview, eval, search, `pipeline` (the background job behind `/memory`) |
 | `gaia/heartbeat/` | Vitals and the background behaviours that give her a pulse |
 | `gaia/static/` | `dashboard/`, `sphere/`, `projection/`, `memory/` and the `shared/` modules they use |
@@ -349,6 +350,55 @@ always opens it too.
 A reverse proxy in front may have a body limit of its own (Coolify/Traefik
 has none by default). A restart during a job marks it `aborted`; press
 **Retry** on the page. Jobs are kept in `data/memory_jobs.json`.
+
+#### Descript
+
+Lucian edits in Descript, so she reads his drive herself. Every
+`GAIA_DESCRIPT_POLL_MINUTES` (5) the server looks into the folders in
+`GAIA_DESCRIPT_FOLDERS`, subfolders included (polling: the Descript API has no
+webhooks). Every composition of a new or changed project is exported as
+markdown with speaker labels and timestamps, put into
+`knowledge/inbox/descript/<event-slug>/<batch>/` and processed like an upload:
+one job per event and round (`gaia-prep --distill`, `gaia-ingest`, overview).
+
+- **Title.** The project name, or "project — composition" when a project has
+  several compositions.
+- **Event.** From `GAIA_DESCRIPT_EVENT_MAP` (longest path prefix wins), else the
+  first subfolder below the watched folder, else the project name. The date is
+  the project's creation date.
+- **Front matter.** `source: descript`, `original:
+  descript:<project>:<composition>`, `speakers` from the labels,
+  `descript_project`, `descript_folder`.
+- **Dedupe.** The manifest `data/descript_sync.json` remembers project and
+  `updated_at`. The same text (sha256) changes nothing; changed text replaces
+  the session. Transcripts under `GAIA_DESCRIPT_MIN_WORDS` words are skipped.
+  A duplicate of an existing session (an exact excerpt, or word-shingle
+  overlap of at least `GAIA_DESCRIPT_DUPLICATE_THRESHOLD`) is skipped and
+  shown on the page as "duplicate"; **Import anyway** takes it after all. The
+  longest composition goes first, so the full event stays and the clip is the
+  duplicate. Known limit: a clip synced before its full event stays a session
+  of its own.
+- **Errors** (invalid token, rate limit) show on the page. **Sync now** does a
+  full listing.
+
+| setting | default | effect |
+| --- | --- | --- |
+| `GAIA_DESCRIPT_API_KEY` | empty | Descript API token; empty = off |
+| `GAIA_DESCRIPT_API_BASE` | `https://descriptapi.com/v1` | API base URL |
+| `GAIA_DESCRIPT_FOLDERS` | `07 Full events;08 Interviews;09 Highlights` | drive folders to watch, `;`-separated, subfolders included |
+| `GAIA_DESCRIPT_EVENT_MAP` | `08 Interviews=Interviews;09 Highlights=Highlights` | `folder path=Event name;...`, longest prefix wins |
+| `GAIA_DESCRIPT_POLL_MINUTES` | `5` | minutes between two looks at the drive; 0 = only on "Sync now" |
+| `GAIA_DESCRIPT_MIN_WORDS` | `20` | shorter transcripts are skipped |
+| `GAIA_DESCRIPT_MAX_PER_SYNC` | `20` | compositions handed to the pipeline per round |
+| `GAIA_DESCRIPT_DUPLICATE_THRESHOLD` | `0.8` | overlap at or above which a transcript counts as a duplicate |
+| `GAIA_DESCRIPT_TIMEOUT_S` | `90` | timeout of a Descript API call, in seconds |
+
+The token comes from Descript, Settings, API Tokens, and is bound to the drive;
+paste the whole `dx_bearer_...:dx_secret_...` string. On the first run the
+drive holds about 300 projects, and each round takes only
+`GAIA_DESCRIPT_MAX_PER_SYNC` (20) compositions, so she catches up over several
+rounds. With an OpenRouter key every new session costs distill calls. In
+steady state it is one small GET per poll; exports happen only on changes.
 
 ## Voice
 
@@ -577,7 +627,8 @@ text, docx, srt ──> gaia-prep ──────┘            |
 Recordings enter through `gaia-transcribe`, text transcripts through
 `gaia-prep`; both write the same session files. Nothing runs automatically.
 Except from `/memory`: an upload there runs the steps as one background job in
-the server (see [`/memory`](#memory)).
+the server (see [`/memory`](#memory)), and from Descript (see
+[Descript](#descript)).
 
 ### `gaia-transcribe` — audio and video to sessions
 

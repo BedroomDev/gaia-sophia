@@ -54,6 +54,9 @@ class Runtime:
     #: The background job behind ``/memory``, a
     #: :class:`~gaia.rag.pipeline.PipelineRunner`; ``None`` without a knowledge store.
     pipeline: Any | None = None
+    #: Lucian's Descript drive flowing into her memory, a
+    #: :class:`~gaia.descript.sync.DescriptSyncer`; ``None`` without a key or a pipeline.
+    descript: Any | None = None
     #: Background warm-up tasks, referenced so they are not collected mid-run.
     _warm_tasks: set[Any] = field(default_factory=set, repr=False)
 
@@ -81,6 +84,7 @@ class Runtime:
         await self._start_voice()
         self._warm_knowledge()
         await self._start_pipeline()
+        await self._start_descript()
 
     async def _start_pipeline(self) -> None:
         """Start the memory pipeline's worker; a failure only costs ``/memory``."""
@@ -99,6 +103,28 @@ class Runtime:
             await self.pipeline.stop()
         except Exception:
             logger.exception("Could not stop the memory pipeline")
+
+    async def _start_descript(self) -> None:
+        """Start the Descript sync after the pipeline; a failure only costs the sync."""
+        if self.descript is None:
+            return
+        try:
+            await self.descript.start()
+        except Exception:
+            logger.exception("Could not start the Descript sync")
+
+    async def _stop_descript(self) -> None:
+        """Stop the Descript sync and close its client; failures are logged, never raised."""
+        if self.descript is None:
+            return
+        try:
+            await self.descript.stop()
+        except Exception:
+            logger.exception("Could not stop the Descript sync")
+        try:
+            await self.descript.client.aclose()
+        except Exception:
+            logger.exception("Could not close the Descript client")
 
     def _warm_knowledge(self) -> None:
         """Load the embedding model in the background so the first search is instant."""
@@ -124,6 +150,7 @@ class Runtime:
 
     async def stop(self) -> None:
         """Put it back to sleep. Safe to call without a preceding :meth:`start`."""
+        await self._stop_descript()
         await self._stop_pipeline()
         await self.stop_web_voice()
         await self.stop_voice()
@@ -293,7 +320,28 @@ def build_runtime(settings: Settings) -> Runtime:
     )
     runtime.web_voice = _build_web_voice(runtime)
     runtime.pipeline = _build_pipeline(runtime)
+    runtime.descript = _build_descript(runtime)
     return runtime
+
+
+def _build_descript(runtime: Runtime) -> Any | None:
+    """Build the Descript sync; without a key or a pipeline there is nothing to sync."""
+    settings = runtime.settings
+    if not settings.descript_api_key or runtime.pipeline is None:
+        return None
+    try:
+        from gaia.descript.client import DescriptClient
+        from gaia.descript.sync import DescriptSyncer
+
+        client = DescriptClient(
+            settings.descript_api_key,
+            base_url=settings.descript_api_base,
+            timeout_s=settings.descript_timeout_s,
+        )
+        return DescriptSyncer(settings, client, runtime.pipeline)
+    except Exception:
+        logger.exception("Could not build the Descript sync, continuing without it")
+        return None
 
 
 def _build_pipeline(runtime: Runtime) -> Any | None:

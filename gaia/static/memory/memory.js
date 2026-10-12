@@ -4,6 +4,7 @@ const STATUS_URL = '/memory/status';
 const UPLOAD_URL = '/memory/upload';
 const JOBS_URL = '/memory/jobs';
 const SESSIONS_URL = '/memory/sessions';
+const DESCRIPT_URL = '/memory/descript';
 const POLL_ACTIVE_MS = 3000;
 const POLL_IDLE_MS = 30000;
 const MIB = 1024 * 1024;
@@ -24,6 +25,10 @@ const memorySummary = $('memory-summary');
 const inboxNote = $('inbox-note');
 const memoryEl = $('memory');
 const dashboardLink = $('dashboard-link');
+const descriptStatus = $('descript-status');
+const descriptSync = $('descript-sync');
+const descriptMessage = $('descript-message');
+const descriptEntries = $('descript-entries');
 
 let status = null;
 let files = [];
@@ -261,6 +266,7 @@ function resultText(job) {
 
 function renderJob(job) {
   const li = el('li', null, 'job');
+  li.id = 'job-' + job.id;
   li.dataset.state = job.state || '';
 
   const head = el('div', null, 'job-head');
@@ -275,15 +281,23 @@ function renderJob(job) {
 
   if (Array.isArray(job.files) && job.files.length) {
     const ul = el('ul', null, 'job-files');
+    let dupCount = 0;
     for (const f of job.files) {
       const parts = [f.name];
       if (f.size !== undefined) parts.push(formatBytes(f.size));
       if (f.action) parts.push(f.action);
       const item = el('li', parts.join(' · '));
       if (f.error) item.append(el('span', ` — ${f.error}`, 'err'));
+      if (f.action === 'skipped-duplicate') {
+        dupCount += 1;
+        item.append(el('span', ' — already in her memory as ' + f.output + ', not imported again', 'dup'));
+      }
       ul.append(item);
     }
     li.append(ul);
+    if (dupCount) {
+      li.append(el('p', `${dupCount} file(s) were already in her memory and were not imported again.`, 'job-warning'));
+    }
   }
 
   const res = resultText(job);
@@ -348,8 +362,122 @@ async function loadJobs() {
   } catch (err) {
     jobsEl.replaceChildren(el('li', err.message, 'job-error'));
   }
+  loadDescript();
   schedulePoll(active);
 }
+
+/* ---------- descript ---------- */
+
+function setDescriptMessage(text, isError = false) {
+  descriptMessage.textContent = text || '';
+  descriptMessage.classList.toggle('is-error', Boolean(isError));
+}
+
+function renderDescriptEntry(entry) {
+  const li = el('li', null, 'entry');
+  li.dataset.state = entry.state || '';
+
+  const name = `${entry.project}${entry.composition && entry.composition !== entry.project ? ' — ' + entry.composition : ''}`;
+  const head = el('div', null, 'job-head');
+  head.append(
+    el('span', name, 'job-event'),
+    el('span', entry.folder_path || '', 'job-when'),
+    el('span', entry.state || '', 'badge'),
+  );
+  li.append(head);
+
+  li.append(el('p', `${entry.event || ''} · ${entry.words ?? 0} words`, 'job-step'));
+  if (entry.reason) li.append(el('p', entry.reason, 'job-result'));
+  if (entry.duplicate_of) {
+    li.append(el('p', `duplicate of ${entry.duplicate_of} (${Math.round((entry.score || 0) * 100)} %) — not imported`, 'job-result'));
+  }
+  const shared = Array.isArray(entry.shares_media_with) ? entry.shares_media_with : [];
+  if (shared.length) li.append(el('p', `shares media with ${shared.length} other project(s)`, 'job-step'));
+
+  if (entry.job_id) {
+    const link = el('a', 'job');
+    link.href = '#job-' + entry.job_id;
+    li.append(link);
+  }
+
+  if (entry.state === 'duplicate' || entry.state === 'skipped') {
+    const force = el('button', 'Import anyway', 'small');
+    force.type = 'button';
+    force.addEventListener('click', () => forceEntry(entry, force));
+    li.append(force);
+  }
+  return li;
+}
+
+async function forceEntry(entry, button) {
+  button.disabled = true;
+  try {
+    const res = await fetch(`${DESCRIPT_URL}/force`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project_id: entry.project_id, composition_id: entry.composition_id }),
+    });
+    if (res.status === 401) throw new Error('Your link has expired — ask for a new one.');
+    if (!res.ok) throw new Error(await descriptDetail(res, `Import did not work (${res.status}).`));
+    setDescriptMessage('Importing anyway…');
+    await loadJobs();
+  } catch (err) {
+    setDescriptMessage(err.message, true);
+    button.disabled = false;
+  }
+}
+
+async function descriptDetail(res, fallback) {
+  try {
+    const body = await res.json();
+    if (body && typeof body.detail === 'string') return body.detail;
+  } catch (_) { /* not JSON */ }
+  return fallback;
+}
+
+async function loadDescript() {
+  try {
+    const d = await getJson(DESCRIPT_URL);
+    if (!d.configured) {
+      descriptStatus.textContent = 'Descript: not configured (set GAIA_DESCRIPT_API_KEY on the server).';
+      descriptSync.hidden = true;
+      descriptEntries.replaceChildren();
+      return;
+    }
+    const c = d.counts || {};
+    descriptStatus.textContent =
+      `Descript: connected to ${d.drive} · ${d.state} · last sync ${formatWhen(d.last_sync) || 'never'} · ` +
+      `${c.synced ?? 0} compositions in her memory, ${c.queued ?? 0} on their way, ${c.duplicate ?? 0} duplicates skipped`;
+    descriptSync.hidden = false;
+    descriptSync.disabled = d.state === 'syncing';
+    if (d.last_error) setDescriptMessage(d.last_error, true);
+    const entries = Array.isArray(d.entries) ? d.entries.slice(0, 20) : [];
+    descriptEntries.replaceChildren(...entries.map(renderDescriptEntry));
+  } catch (err) {
+    descriptStatus.textContent = err.message;
+  }
+}
+
+descriptSync.addEventListener('click', async () => {
+  descriptSync.disabled = true;
+  try {
+    const res = await fetch(`${DESCRIPT_URL}/sync`, { method: 'POST', credentials: 'same-origin' });
+    if (res.status === 409) {
+      setDescriptMessage('A sync is already running.', true);
+    } else if (res.status === 401) {
+      setDescriptMessage('Your link has expired — ask for a new one.', true);
+    } else if (!res.ok) {
+      setDescriptMessage(await descriptDetail(res, `Sync did not start (${res.status}).`), true);
+    } else {
+      setDescriptMessage('Looking at the drive…');
+      await loadJobs();
+    }
+  } catch (err) {
+    setDescriptMessage(err.message, true);
+  }
+  descriptSync.disabled = false;
+});
 
 /* ---------- memory ---------- */
 

@@ -1,0 +1,844 @@
+"""Keep Gaia's memory in step with the Descript drive.
+
+:class:`DescriptSyncer` looks at the watched folders of the drive every few
+minutes (or on "Sync now"), decides per composition whether it is new,
+changed, unchanged, too short or a duplicate of a session she already knows,
+writes the new transcripts as Markdown files with YAML front matter into
+``knowledge/inbox/descript/<event>/<batch>/`` and hands each batch to the
+memory pipeline.  What it saw and decided lives in ``data/descript_sync.json``.
+
+* Polling, not webhooks: Descript's API has none.  A round lists only projects
+  updated after ``cursor − CURSOR_OVERLAP_S``; "Sync now" lists everything.
+* One sync at a time; a second request while one runs is refused, not queued.
+* A refused key, a rate limit or a broken drive stops the round; what was
+  written so far is still submitted and the cursor never moves past a project
+  that failed.
+* Everything blocking (file reads and writes, the duplicate search) runs in
+  worker threads.
+* A batch folder is named by its own :func:`~gaia.rag.pipeline.new_job_id`
+  call when it is created; the pipeline's job gets a different id on submit.
+  The link between the two is ``CompositionEntry.batch_dir`` / ``job_id``.
+* A session file dropped without a replacement (the new text is too short or a
+  duplicate) is followed by an ingest-only job, so its chunks leave the index.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, ValidationError
+
+from gaia.config import Settings
+from gaia.descript.client import (
+    DEFAULT_RETRY_AFTER_S,
+    Composition,
+    DescriptAuthError,
+    DescriptError,
+    DescriptRateLimited,
+    Project,
+)
+from gaia.descript.transcript import normalise_transcript
+from gaia.rag.dedupe import SessionTexts, comparable
+from gaia.rag.pipeline import (
+    INBOX_DIR,
+    KIND_TEXT,
+    STATE_ABORTED,
+    STATE_DONE,
+    JobFile,
+    new_job_id,
+)
+from gaia.rag.pipeline import STATE_FAILED as JOB_FAILED
+from gaia.rag.prep import ACTION_FAILED, ACTION_SKIPPED_DUPLICATE
+from gaia.rag.schema import META_FILE, slugify
+
+logger = logging.getLogger(__name__)
+
+MANIFEST_FILE = "descript_sync.json"
+INBOX_SUBDIR = "descript"
+SOURCE = "descript"
+CURSOR_OVERLAP_S = 120
+INITIAL_DELAY_S = 20.0
+MAX_ENTRIES_SHOWN = 20
+TASK_NAME = "gaia-descript-sync"
+
+STATE_QUEUED = "queued"
+STATE_SYNCED = "synced"
+STATE_DUPLICATE = "duplicate"
+STATE_SKIPPED = "skipped"
+STATE_FAILED = "failed"
+STATE_ERROR = "error"
+ENTRY_STATES = (
+    STATE_QUEUED,
+    STATE_SYNCED,
+    STATE_DUPLICATE,
+    STATE_SKIPPED,
+    STATE_FAILED,
+    STATE_ERROR,
+)
+#: Compositions in these states are looked at again, whatever their project says.
+RETRY_STATES = frozenset({STATE_ERROR, STATE_FAILED})
+
+SYNC_IDLE = "idle"
+SYNC_RUNNING = "syncing"
+SYNC_ERROR = "error"
+
+UNAUTHORIZED_ERROR = "unauthorized — check GAIA_DESCRIPT_API_KEY"
+RATE_LIMITED_WAITING = "rate limited, waiting"
+
+
+# ------------------------------------------------------------------ models
+
+
+class CompositionEntry(BaseModel):
+    """What the syncer knows about one composition."""
+
+    composition_id: str
+    name: str = ""
+    duration_s: float = 0.0
+    title: str = ""
+    state: str = STATE_QUEUED
+    reason: str = ""
+    duplicate_of: str = ""
+    score: float = 0.0
+    text_sha256: str = ""
+    words: int = 0
+    speakers: list[str] = []
+    batch_dir: str = ""
+    file: str = ""
+    session_path: str = ""
+    job_id: str = ""
+    synced_at: str = ""
+    forced: bool = False
+
+
+class ProjectEntry(BaseModel):
+    """What the syncer knows about one project and its compositions."""
+
+    project_id: str
+    name: str
+    folder_path: str = ""
+    event: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+    seen_at: str = ""
+    shares_media_with: list[str] = []
+    media_files: list[str] = []
+    compositions: dict[str, CompositionEntry] = {}
+
+
+class SyncManifest(BaseModel):
+    """``data/descript_sync.json``."""
+
+    version: int = 1
+    cursor: str = ""
+    last_sync: str = ""
+    last_full: str = ""
+    last_error: str = ""
+    drive_id: str = ""
+    drive_name: str = ""
+    projects: dict[str, ProjectEntry] = {}
+
+
+@dataclass
+class SyncRound:
+    """What one round did."""
+
+    full: bool
+    seen: int = 0
+    unchanged: int = 0
+    exported: int = 0
+    queued: int = 0
+    skipped: int = 0
+    duplicates: int = 0
+    errors: list[str] = field(default_factory=list)
+    jobs: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _Batch:
+    """One inbox batch folder of a round: all new compositions of one event."""
+
+    event: str
+    relative: str
+    files: list[JobFile] = field(default_factory=list)
+    entries: list[CompositionEntry] = field(default_factory=list)
+
+
+# ----------------------------------------------------------------- helpers
+
+
+def folder_list(value: str) -> list[str]:
+    """``"a; b;;c"`` → ``["a", "b", "c"]``."""
+    return [part.strip() for part in (value or "").split(";") if part.strip()]
+
+
+def event_map(value: str) -> dict[str, str]:
+    """``"folder=Event;other=Other"`` → ``{"folder": "Event", "other": "Other"}``."""
+    mapping: dict[str, str] = {}
+    for part in (value or "").split(";"):
+        if "=" not in part:
+            continue
+        folder, event = part.split("=", 1)
+        folder, event = folder.strip(), event.strip()
+        if folder and event:
+            mapping[folder] = event
+    return mapping
+
+
+def _below(folder_path: str, folder: str) -> bool:
+    return folder_path == folder or folder_path.startswith(folder + "/")
+
+
+def watched_root(folder_path: str, folders: list[str]) -> str | None:
+    """The longest watched folder that holds ``folder_path``, else ``None``."""
+    matches = [folder for folder in folders if folder_path and _below(folder_path, folder)]
+    return max(matches, key=len) if matches else None
+
+
+def event_for(
+    project_name: str, folder_path: str, folders: list[str], mapping: dict[str, str]
+) -> str:
+    """Event of a project: mapped folder (longest prefix) > first subfolder > project name."""
+    mapped = [folder for folder in mapping if folder_path and _below(folder_path, folder)]
+    if mapped:
+        return mapping[max(mapped, key=len)]
+    root = watched_root(folder_path, folders)
+    if root is not None and folder_path != root:
+        segment = folder_path[len(root) + 1 :].split("/")[0].strip()
+        if segment:
+            return segment
+    return project_name
+
+
+def title_for(project: Project, composition: Composition, count: int) -> str:
+    """The project name, or ``"<project> — <composition>"`` when the project holds several."""
+    name = composition.name.strip()
+    if count <= 1 or not name or name == project.name:
+        return project.name
+    return f"{project.name} — {name}"
+
+
+def inbox_filename(project: Project, composition: Composition, count: int) -> str:
+    return slugify(title_for(project, composition, count)) + ".md"
+
+
+def inbox_meta(
+    project: Project,
+    composition: Composition,
+    count: int,
+    event: str,
+    speakers: list[str],
+) -> dict[str, Any]:
+    """The front matter of an inbox file (prep takes it over into the session file)."""
+    meta: dict[str, Any] = {
+        "title": title_for(project, composition, count),
+        "date": project.created_at[:10],
+        "event": event,
+    }
+    if speakers:
+        meta["speakers"] = list(speakers)
+    meta.update(
+        {
+            "source": SOURCE,
+            "original": f"descript:{project.id}:{composition.id}",
+            "duration_s": round(float(composition.duration or 0.0), 1),
+            "descript_project": project.name,
+            "descript_folder": project.folder_path,
+        }
+    )
+    return meta
+
+
+def render_inbox_file(meta: dict[str, Any], body: str) -> str:
+    """Front matter and transcript — no ``# Title`` line (the title is in the front matter)."""
+    front = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True)
+    return f"---\n{front}---\n\n{body.strip()}\n"
+
+
+def _parse_time(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _iso_z(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _unlink(path: Path) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        path.unlink()
+
+
+# ------------------------------------------------------------------ syncer
+
+
+class DescriptSyncer:
+    """Polls the drive and feeds new transcripts into the memory pipeline."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        client: Any,
+        pipeline: Any,
+        *,
+        manifest_path: Path | None = None,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.client = client
+        self.pipeline = pipeline
+        self.manifest_path = (
+            Path(manifest_path) if manifest_path else Path(settings.data_dir) / MANIFEST_FILE
+        )
+        self._now = now or (lambda: datetime.now(UTC))
+        self.manifest = SyncManifest()
+        self._lock = asyncio.Lock()
+        self._wake = asyncio.Event()
+        self._full_requested = False
+        self._forced: list[tuple[str, str]] = []
+        self._retry_not_before: float = 0.0
+        self._task: asyncio.Task[None] | None = None
+        self._dropped: list[str] = []
+        self.state = SYNC_IDLE
+        self.initial_delay_s = INITIAL_DELAY_S
+        self.next_sync = ""
+
+    # ------------------------------------------------------------ manifest
+
+    @property
+    def knowledge(self) -> Path:
+        return Path(self.settings.knowledge_dir)
+
+    def _iso_now(self) -> str:
+        return self._now().astimezone(UTC).isoformat(timespec="seconds")
+
+    def load(self) -> None:
+        """Read the manifest; an unreadable one starts fresh (with a warning)."""
+        try:
+            data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            self.manifest = SyncManifest.model_validate(data)
+        except FileNotFoundError:
+            self.manifest = SyncManifest()
+        except (OSError, ValueError, ValidationError):
+            logger.warning("unreadable %s — starting fresh", self.manifest_path)
+            self.manifest = SyncManifest()
+
+    def _dump(self) -> str:
+        return self.manifest.model_dump_json(indent=2) + "\n"
+
+    def _write(self, text: str) -> None:
+        try:
+            self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.manifest_path.with_name(self.manifest_path.name + ".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, self.manifest_path)
+        except OSError:
+            logger.exception("could not write %s", self.manifest_path)
+
+    def _save(self) -> None:
+        """Write the manifest atomically."""
+        self._write(self._dump())
+
+    async def _asave(self) -> None:
+        """:meth:`_save` from the event loop: serialise here, write in a thread."""
+        await asyncio.to_thread(self._write, self._dump())
+
+    # ----------------------------------------------------------- lifecycle
+
+    async def start(self) -> None:
+        self.load()
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run(), name=TASK_NAME)
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        self.state = SYNC_IDLE
+
+    @property
+    def running(self) -> bool:
+        return self._lock.locked()
+
+    def request_sync(self, *, full: bool = True) -> bool:
+        """Ask the loop for a round; ``False`` while one is running."""
+        if self._lock.locked():
+            return False
+        self._full_requested = self._full_requested or full
+        self._wake.set()
+        return True
+
+    def force(self, project_id: str, composition_id: str) -> bool:
+        """Export one known composition next round, past the length and duplicate checks."""
+        if self._lock.locked():
+            return False
+        project = self.manifest.projects.get(project_id)
+        if project is None or composition_id not in project.compositions:
+            return False
+        if (project_id, composition_id) not in self._forced:
+            self._forced.append((project_id, composition_id))
+        self._wake.set()
+        return True
+
+    def _poll_seconds(self) -> float | None:
+        minutes = float(self.settings.descript_poll_minutes or 0)
+        return minutes * 60 if minutes > 0 else None
+
+    def _set_next_sync(self) -> None:
+        seconds = self._poll_seconds()
+        self.next_sync = (
+            (self._now() + timedelta(seconds=seconds)).astimezone(UTC).isoformat(timespec="seconds")
+            if seconds is not None
+            else ""
+        )
+
+    async def _run(self) -> None:
+        await asyncio.sleep(self.initial_delay_s)
+        if self._poll_seconds() is not None:
+            self._wake.set()  # with polling on, the first look comes right after the delay
+        while True:
+            try:
+                await asyncio.wait_for(self._wake.wait(), self._poll_seconds())
+            except TimeoutError:
+                pass
+            self._wake.clear()
+            full = self._full_requested
+            self._full_requested = False
+            try:
+                await self.sync(full=full)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("descript sync round failed")
+            self._set_next_sync()
+
+    # ------------------------------------------------------------- the round
+
+    async def sync(self, *, full: bool = False) -> SyncRound | None:
+        """One round over the drive; ``None`` if a round is already running."""
+        if self._lock.locked():
+            return None
+        async with self._lock:
+            self.state = SYNC_RUNNING
+            rnd = SyncRound(full=full)
+            self._dropped = []
+            if self.reconcile(save=False):
+                await self._asave()
+            if time.monotonic() < self._retry_not_before:
+                rnd.errors.append(RATE_LIMITED_WAITING)
+                self.state = SYNC_ERROR
+                return rnd
+            batches: dict[str, _Batch] = {}
+            ok = False
+            try:
+                await self._round(rnd, batches)
+                ok = True
+            except DescriptAuthError:
+                logger.warning("descript sync: the key was refused")
+                self.manifest.last_error = UNAUTHORIZED_ERROR
+            except DescriptRateLimited as exc:
+                wait_s = (
+                    exc.retry_after_s if exc.retry_after_s is not None else DEFAULT_RETRY_AFTER_S
+                )
+                self._retry_not_before = time.monotonic() + wait_s
+                self.manifest.last_error = (
+                    f"rate limited by Descript, trying again in {int(wait_s)} s"
+                )
+                logger.warning("descript sync: %s", self.manifest.last_error)
+            except (DescriptError, OSError) as exc:
+                logger.warning("descript sync failed: %s", exc)
+                self.manifest.last_error = str(exc)
+            except Exception as exc:
+                self.manifest.last_error = f"sync failed: {exc}"
+                raise
+            finally:
+                self._submit(rnd, batches)
+                self._ingest_dropped(rnd)
+                if ok:
+                    stamp = self._iso_now()
+                    self.manifest.last_sync = stamp
+                    if full:
+                        self.manifest.last_full = stamp
+                    self.manifest.last_error = ""
+                    self.state = SYNC_IDLE
+                else:
+                    self.state = SYNC_ERROR
+                    if self.manifest.last_error:
+                        rnd.errors.append(self.manifest.last_error)
+                await self._asave()
+            return rnd
+
+    async def _round(self, rnd: SyncRound, batches: dict[str, _Batch]) -> None:
+        settings = self.settings
+        drive = await self.client.status()
+        self.manifest.drive_id = drive.drive_id or ""
+        self.manifest.drive_name = drive.drive_name or ""
+
+        updated_after: str | None = None
+        if not rnd.full and self.manifest.cursor:
+            cursor = _parse_time(self.manifest.cursor)
+            updated_after = _iso_z(cursor - timedelta(seconds=CURSOR_OVERLAP_S))
+        projects = await self.client.list_projects(
+            updated_after=updated_after, sort="updated_at", direction="asc"
+        )
+        folders = folder_list(settings.descript_folders)
+        mapping = event_map(settings.descript_event_map)
+        candidates = [p for p in projects if watched_root(p.folder_path, folders) is not None]
+        candidates.sort(key=lambda p: p.updated_at)
+
+        texts = SessionTexts(settings.knowledge_dir)
+        await asyncio.to_thread(texts.refresh)
+
+        forced, self._forced = self._forced, []
+        for project_id, composition_id in forced:
+            await self._export_forced(rnd, batches, project_id, composition_id)
+
+        frozen = False
+        for project in candidates:
+            if rnd.exported >= settings.descript_max_per_sync:
+                break
+            rnd.seen += 1
+            entry = self.manifest.projects.get(project.id)
+            if (
+                entry is not None
+                and entry.updated_at == project.updated_at
+                and not any(c.state in RETRY_STATES for c in entry.compositions.values())
+            ):
+                rnd.unchanged += 1
+                if not frozen:
+                    self.manifest.cursor = project.updated_at
+                continue
+            failed, complete = await self._sync_project(
+                rnd, batches, texts, project, folders, mapping
+            )
+            if (failed or not complete) and not frozen:
+                frozen = True
+                if self.manifest.cursor and _parse_time(self.manifest.cursor) > _parse_time(
+                    project.updated_at
+                ):
+                    self.manifest.cursor = project.updated_at
+            if not frozen:
+                self.manifest.cursor = project.updated_at
+            await self._asave()
+            if not complete:
+                break  # the limit was hit inside this project; the rest comes next round
+
+    async def _sync_project(
+        self,
+        rnd: SyncRound,
+        batches: dict[str, _Batch],
+        texts: SessionTexts,
+        project: Project,
+        folders: list[str],
+        mapping: dict[str, str],
+    ) -> tuple[bool, bool]:
+        """Look at the compositions of ``project``: ``(an export failed, all were looked at)``.
+
+        Stops before the next export once ``descript_max_per_sync`` files are
+        queued; the project's ``updated_at`` then stays old, so it comes again.
+        """
+        settings = self.settings
+        detail = await self.client.get_project(project.id)
+        event = event_for(project.name, project.folder_path, folders, mapping)
+        entry = self.manifest.projects.get(project.id)
+        if entry is None:
+            entry = ProjectEntry(project_id=project.id, name=project.name)
+            self.manifest.projects[project.id] = entry
+        entry.name = project.name
+        entry.folder_path = project.folder_path
+        entry.event = event
+        entry.created_at = project.created_at
+        media = list(detail.media_files)
+        entry.media_files = media
+        entry.shares_media_with = [
+            other_id
+            for other_id, other in self.manifest.projects.items()
+            if other_id != project.id and set(other.media_files) & set(media)
+        ]
+
+        compositions = sorted(detail.compositions, key=lambda c: c.duration, reverse=True)
+        count = len(compositions)
+        failed = False
+        for composition in compositions:
+            if rnd.exported >= settings.descript_max_per_sync:
+                entry.seen_at = self._iso_now()
+                return failed, False
+            centry = entry.compositions.get(composition.id)
+            if centry is None:
+                centry = CompositionEntry(composition_id=composition.id)
+                entry.compositions[composition.id] = centry
+            centry.name = composition.name
+            centry.duration_s = round(float(composition.duration or 0.0), 1)
+            centry.title = title_for(project, composition, count)
+            try:
+                text = await self.client.export_transcript(project.id, composition.id)
+            except (DescriptAuthError, DescriptRateLimited):
+                raise
+            except DescriptError as exc:
+                centry.state, centry.reason = STATE_ERROR, str(exc)
+                rnd.errors.append(f"{centry.title}: {exc}")
+                failed = True
+                continue
+            norm = normalise_transcript(text)
+            comp_text = comparable(norm.body)
+            sha = hashlib.sha256(comp_text.encode("utf-8")).hexdigest()
+            if centry.text_sha256 == sha and centry.state not in RETRY_STATES:
+                continue  # same words as last time
+            centry.text_sha256 = sha
+            centry.words = norm.words
+            centry.speakers = list(norm.speakers)
+            centry.forced = False
+            centry.duplicate_of, centry.score, centry.reason = "", 0.0, ""
+            if norm.words < settings.descript_min_words:
+                await self._drop_session(centry)
+                centry.state = STATE_SKIPPED
+                centry.reason = f"too short ({norm.words} words)"
+                rnd.skipped += 1
+                continue
+            dup = await asyncio.to_thread(
+                texts.find_duplicate,
+                comp_text,
+                settings.descript_duplicate_threshold,
+                exclude=centry.session_path,
+            )
+            if dup is not None:
+                await self._drop_session(centry)
+                centry.state = STATE_DUPLICATE
+                centry.duplicate_of, centry.score = dup[0], round(dup[1], 3)
+                rnd.duplicates += 1
+                continue
+            await self._queue(rnd, batches, project, composition, count, event, norm, centry)
+            texts.add(f"descript:{project.id}:{composition.id}", comp_text)
+        entry.updated_at = project.updated_at
+        entry.seen_at = self._iso_now()
+        return failed, True
+
+    async def _export_forced(
+        self, rnd: SyncRound, batches: dict[str, _Batch], project_id: str, composition_id: str
+    ) -> None:
+        entry = self.manifest.projects.get(project_id)
+        if entry is None or composition_id not in entry.compositions:
+            return
+        centry = entry.compositions[composition_id]
+        project = Project(
+            id=entry.project_id,
+            name=entry.name,
+            created_at=entry.created_at,
+            updated_at=entry.updated_at,
+            folder_path=entry.folder_path,
+        )
+        composition = Composition(id=composition_id, name=centry.name, duration=centry.duration_s)
+        count = max(len(entry.compositions), 1)
+        try:
+            text = await self.client.export_transcript(project_id, composition_id)
+        except (DescriptAuthError, DescriptRateLimited):
+            raise
+        except DescriptError as exc:
+            centry.state, centry.reason = STATE_ERROR, str(exc)
+            rnd.errors.append(f"{centry.title or entry.name}: {exc}")
+            return
+        norm = normalise_transcript(text)
+        centry.text_sha256 = hashlib.sha256(comparable(norm.body).encode("utf-8")).hexdigest()
+        centry.words = norm.words
+        centry.speakers = list(norm.speakers)
+        centry.title = title_for(project, composition, count)
+        centry.duplicate_of, centry.score, centry.reason = "", 0.0, ""
+        event = entry.event or entry.name
+        await self._queue(rnd, batches, project, composition, count, event, norm, centry)
+        centry.forced = True
+        await self._asave()
+
+    async def _drop_session(self, centry: CompositionEntry) -> None:
+        """Delete the session file this composition produced before (if any)."""
+        if centry.session_path:
+            path = self.knowledge / centry.session_path
+            if path.is_file():
+                await asyncio.to_thread(_unlink, path)
+                self._dropped.append(centry.session_path)
+        centry.session_path = ""
+
+    async def _queue(
+        self,
+        rnd: SyncRound,
+        batches: dict[str, _Batch],
+        project: Project,
+        composition: Composition,
+        count: int,
+        event: str,
+        norm: Any,
+        centry: CompositionEntry,
+    ) -> None:
+        """Write the inbox file into this round's batch of ``event``."""
+        await self._drop_session(centry)
+        batch = batches.get(event)
+        if batch is None:
+            relative = f"{INBOX_DIR}/{INBOX_SUBDIR}/{slugify(event)}/{new_job_id()}"
+            batch = _Batch(event=event, relative=relative)
+            meta_text = yaml.safe_dump(
+                {"event": event, "source": SOURCE}, sort_keys=False, allow_unicode=True
+            )
+            await asyncio.to_thread(_write_text, self.knowledge / relative / META_FILE, meta_text)
+            batches[event] = batch
+        name = inbox_filename(project, composition, count)
+        taken = {file.name for file in batch.files}
+        stem, n = name[: -len(".md")], 2
+        while name in taken:
+            name = f"{stem}-{n}.md"
+            n += 1
+        meta = inbox_meta(project, composition, count, event, norm.speakers)
+        content = render_inbox_file(meta, norm.body)
+        await asyncio.to_thread(_write_text, self.knowledge / batch.relative / name, content)
+        batch.files.append(JobFile(name=name, size=len(content.encode("utf-8")), kind=KIND_TEXT))
+        batch.entries.append(centry)
+        centry.state = STATE_QUEUED
+        centry.batch_dir = batch.relative
+        centry.file = name
+        centry.job_id = ""
+        centry.synced_at = ""
+        rnd.exported += 1
+
+    def _submit(self, rnd: SyncRound, batches: dict[str, _Batch]) -> None:
+        """Hand every batch of the round to the pipeline."""
+        for batch in batches.values():
+            if not batch.files:
+                continue
+            try:
+                job = self.pipeline.submit(
+                    batch.event,
+                    batch.relative,
+                    {"event": batch.event, "source": SOURCE},
+                    batch.files,
+                )
+            except Exception as exc:
+                logger.exception("descript sync: could not submit %s", batch.relative)
+                rnd.errors.append(f"could not submit {batch.relative}: {exc}")
+                continue
+            for centry in batch.entries:
+                centry.job_id = job.id
+            rnd.jobs.append(job.id)
+            rnd.queued += len(batch.files)
+
+    def _ingest_dropped(self, rnd: SyncRound) -> None:
+        """Re-ingest once if session files were deleted and no batch job does it anyway."""
+        dropped, self._dropped = self._dropped, []
+        if not dropped or rnd.jobs:
+            return
+        submit = getattr(self.pipeline, "submit_ingest_only", None)
+        if not callable(submit):
+            return
+        try:
+            job = submit(SOURCE, f"descript sync removed {len(dropped)} session file(s)")
+        except Exception as exc:
+            logger.exception("descript sync: could not queue the re-ingest")
+            rnd.errors.append(f"could not queue the re-ingest: {exc}")
+            return
+        rnd.jobs.append(job.id)
+
+    # ------------------------------------------------------------ reconcile
+
+    def reconcile(self, *, save: bool = True) -> bool:
+        """Carry finished pipeline jobs over into the manifest; ``True`` if anything changed.
+
+        With ``save=False`` nothing is written (the caller saves, or the next round does).
+        """
+        changed = False
+        for project in self.manifest.projects.values():
+            for centry in project.compositions.values():
+                if centry.state != STATE_QUEUED or not centry.job_id:
+                    continue
+                job = self.pipeline.get(centry.job_id)
+                if job is None:
+                    centry.state, centry.reason = STATE_FAILED, "job is gone"
+                    changed = True
+                    continue
+                if job.state == STATE_DONE:
+                    file = next((f for f in job.files if f.name == centry.file), None)
+                    if file is None:
+                        centry.state, centry.reason = STATE_FAILED, "file is not in its job"
+                    elif file.action == ACTION_SKIPPED_DUPLICATE:
+                        centry.state = STATE_DUPLICATE
+                        centry.duplicate_of = file.output
+                    elif file.action == ACTION_FAILED or file.error:
+                        centry.state = STATE_FAILED
+                        centry.reason = file.error or "prep failed"
+                    else:
+                        centry.state = STATE_SYNCED
+                        centry.session_path = file.output
+                        centry.synced_at = job.finished
+                    changed = True
+                elif job.state in (JOB_FAILED, STATE_ABORTED):
+                    centry.state, centry.reason = STATE_FAILED, job.error
+                    changed = True
+        if changed and save:
+            self._save()
+        return changed
+
+    # ------------------------------------------------------------- snapshot
+
+    def snapshot(self) -> dict[str, Any]:
+        """The sync's state for the /memory page (never the key); writes nothing."""
+        self.reconcile(save=False)
+        counts = dict.fromkeys(ENTRY_STATES, 0)
+        rows: list[tuple[str, dict[str, Any]]] = []
+        for project in self.manifest.projects.values():
+            for centry in project.compositions.values():
+                if centry.state in counts:
+                    counts[centry.state] += 1
+                rows.append(
+                    (
+                        centry.synced_at or project.seen_at,
+                        {
+                            "project_id": project.project_id,
+                            "project": project.name,
+                            "composition_id": centry.composition_id,
+                            "composition": centry.name,
+                            "folder_path": project.folder_path,
+                            "event": project.event,
+                            "title": centry.title,
+                            "state": centry.state,
+                            "reason": centry.reason,
+                            "duplicate_of": centry.duplicate_of,
+                            "score": centry.score,
+                            "words": centry.words,
+                            "job_id": centry.job_id,
+                            "session_path": centry.session_path,
+                            "synced_at": centry.synced_at,
+                            "shares_media_with": list(project.shares_media_with),
+                        },
+                    )
+                )
+        rows.sort(key=lambda row: row[0], reverse=True)
+        return {
+            "configured": True,
+            "state": self.state,
+            "running": self.running,
+            "drive": self.manifest.drive_name,
+            "last_sync": self.manifest.last_sync,
+            "last_full": self.manifest.last_full,
+            "last_error": self.manifest.last_error,
+            "next_sync": self.next_sync,
+            "poll_minutes": self.settings.descript_poll_minutes,
+            "folders": folder_list(self.settings.descript_folders),
+            "projects": len(self.manifest.projects),
+            "counts": counts,
+            "entries": [row for _, row in rows[:MAX_ENTRIES_SHOWN]],
+        }

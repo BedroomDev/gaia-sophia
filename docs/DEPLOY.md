@@ -93,6 +93,8 @@ Image size and build time have not been measured.
      secret with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
      `GAIA_OPENROUTER_API_KEY` is needed for her own musings, `gaia-prep` and
      `gaia-overview`; `GAIA_ELEVENLABS_API_KEY` only for `gaia-transcribe`.
+     Optional: `GAIA_DESCRIPT_API_KEY` to pull Lucian's Descript drive in
+     (see step 5).
    - Set `GAIA_PUBLIC_URL` to the https domain from step 3.
    - Switch off **Build Variable** for every entry, or disable
      Configuration > Advanced > "Inject Build Args to Dockerfile". Nothing is
@@ -169,6 +171,13 @@ server transcribes, prepares and indexes them as one background job and the
 page shows its progress. No restart is needed. Large recordings need a reverse
 proxy without a small body limit (Coolify/Traefik has none by default), and the
 limits `GAIA_UPLOAD_MAX_FILE_MB` (512) and `GAIA_UPLOAD_MAX_FILES` (20) apply.
+
+**From Descript (no clicks at all).** Set `GAIA_DESCRIPT_API_KEY` (Descript,
+Settings, API Tokens; the whole `dx_bearer_...:dx_secret_...` string) and
+restart. `/memory` then shows "Descript: connected to <drive>". The first round
+runs after 20 seconds, then every 5 minutes. The drive holds about 300
+projects, so throttle the first run with `GAIA_DESCRIPT_MAX_PER_SYNC` (20
+compositions per round).
 
 **With SSH access to the server.** On the machine that has the knowledge:
 
@@ -281,6 +290,10 @@ around the clock, whether or not anyone is watching. `GAIA_REFLECTION_LLM=false`
 makes her quote the memory instead of calling the model;
 `GAIA_HEARTBEAT_ENABLED=false` switches the musings off entirely. Either
 stops the cost.
+
+With `GAIA_DESCRIPT_API_KEY` set, the Descript sync costs one small GET every
+5 minutes; exports happen only when a project changed, and distill calls only
+for new sessions.
 
 ## 8. Update, rollback, backup
 

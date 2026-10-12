@@ -37,6 +37,17 @@ from pydantic import BaseModel, Field
 
 from gaia.config import Settings, get_settings
 from gaia.rag import schema
+from gaia.rag.dedupe import (  # noqa: F401  (re-exported for callers of gaia.rag.prep)
+    _SPEAKER_PREFIX,
+    _TIMESTAMP,
+    _TRANSCRIPT_LINE,
+    _WORD,
+    EDGE_CHARS,
+    is_contained,
+    normalise,
+    transcript_text,
+)
+from gaia.rag.dedupe import comparable as _comparable
 from gaia.rag.distill import distill_long
 from gaia.rag.formats import SUPPORTED, merge_turns, parse_file
 
@@ -60,9 +71,6 @@ KEEP_PARAGRAPH_WORDS = 200
 #: A first paragraph with fewer real words than this may be read as a heading.
 HEADING_MAX_WORDS = 15
 
-#: How much of a transcript's head and tail decides containment in another one.
-EDGE_CHARS = 500
-
 ACTION_CONVERTED = "converted"
 ACTION_SKIPPED_DUPLICATE = "skipped-duplicate"
 ACTION_SKIPPED_IMPORTED = "skipped-imported"
@@ -77,8 +85,6 @@ MANIFEST_FILE = "prep_manifest.json"
 #: Folder below ``settings.data_dir`` where ``distill_long`` caches its map notes.
 DISTILL_CACHE_DIR = "distill"
 
-_ZERO_WIDTH = re.compile("[\u200b\u200c\u200d\u2060\ufeff]")
-_WHITESPACE = re.compile(r"\s+")
 _SLUG_UNSAFE = re.compile(r"[^a-z0-9]+")
 
 #: Split after ``.``/``!``/``?`` (plus closing quotes) when the next sentence
@@ -137,13 +143,6 @@ def extract_docx_text(path: Path | str) -> list[str]:
         if text:
             paragraphs.append(text)
     return paragraphs
-
-
-def normalise(text: str) -> str:
-    """Collapse unicode whitespace quirks without touching any word."""
-    text = unicodedata.normalize("NFC", text)
-    text = _ZERO_WIDTH.sub("", text)
-    return _WHITESPACE.sub(" ", text).strip()
 
 
 # -------------------------------------------------------------------- cleanup
@@ -272,23 +271,6 @@ def _as_iso(groups: tuple[str, ...], order: str) -> str:
     except (KeyError, ValueError):
         return ""
     return moment.isoformat()
-
-
-# ------------------------------------------------------------------ duplicates
-
-
-def is_contained(needle_text: str, hay_text: str, edge_chars: int = EDGE_CHARS) -> bool:
-    """Whether ``needle_text`` looks like an excerpt of ``hay_text``.
-
-    Comparing the first and last ``edge_chars`` of the normalised, lowercased
-    needle is enough to recognise a re-export of the same recording without
-    paying for a full diff of tens of thousands of words.
-    """
-    needle = normalise(needle_text).lower()
-    hay = normalise(hay_text).lower()
-    if not needle or not hay:
-        return False
-    return needle[:edge_chars] in hay and needle[-edge_chars:] in hay
 
 
 # --------------------------------------------------------------------- writing
@@ -713,17 +695,7 @@ def _build_document(
     return meta, body
 
 
-_TIMESTAMP = re.compile(r"\[\d{1,2}:\d{2}:\d{2}\]")
-_SPEAKER_PREFIX = re.compile(r"\*\*[^*\n]+?:\*\*")
-_WORD = re.compile(r"\w+")
-_TRANSCRIPT_LINE = re.compile(r"^## Transcript[ \t\r]*$", re.MULTILINE)
 _H1_LINE = re.compile(r"^# (.+?)[ \t\r]*$", re.MULTILINE)
-
-
-def _comparable(text: str) -> str:
-    """Reduce a transcript to its words: no timestamps, no speaker labels, no punctuation."""
-    text = _SPEAKER_PREFIX.sub(" ", _TIMESTAMP.sub(" ", text))
-    return " ".join(word.lower() for word in _WORD.findall(text))
 
 
 def _folder_texts(
@@ -741,9 +713,9 @@ def _folder_texts(
                     text = path.read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError):
                     continue
-                match = _TRANSCRIPT_LINE.search(text)
-                transcript = text[match.end() :] if match else _split_front_matter(text)[1]
-                texts.append((path.relative_to(knowledge).as_posix(), _comparable(transcript)))
+                texts.append(
+                    (path.relative_to(knowledge).as_posix(), _comparable(transcript_text(text)))
+                )
         cache[folder] = texts
     return cache[folder]
 

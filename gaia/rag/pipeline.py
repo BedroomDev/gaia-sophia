@@ -103,6 +103,9 @@ STEP_OVERVIEW = "overview"
 KIND_TEXT = "text"
 KIND_MEDIA = "media"
 
+#: ``job.meta`` flag of a job that only re-ingests (no batch folder, no files).
+INGEST_ONLY = "ingest_only"
+
 WORKER_NAME = "gaia-memory-pipeline"
 RESTARTED_ERROR = "server restarted during the run"
 NOTHING_IMPORTED_ERROR = "no file could be imported"
@@ -394,11 +397,21 @@ class PipelineRunner:
         self._queue.put_nowait(job.id)
         return job
 
+    def submit_ingest_only(self, event: str, reason: str = "") -> Job:
+        """Queue a job that only runs ingest and overview.
+
+        For when session files were deleted outside a batch (e.g. the Descript
+        sync dropping a replaced transcript): the ingest removes their chunks.
+        """
+        return self.submit(event, "", {INGEST_ONLY: True, "reason": reason}, [])
+
     def retry(self, job_id: str) -> Job:
         """Queue the batch of ``job_id`` again with the files still in its folder."""
         job = self.get(job_id)
         if job is None:
             raise KeyError(job_id)
+        if job.meta.get(INGEST_ONLY):
+            return self.submit_ingest_only(job.event, str(job.meta.get("reason", "")))
         folder = Path(self.settings.knowledge_dir) / job.batch_dir
         names = (
             sorted(
@@ -471,7 +484,9 @@ class PipelineRunner:
         self._save()
 
         plan = [STEP_PREP, STEP_INGEST, STEP_OVERVIEW]
-        if any(file.kind == KIND_MEDIA for file in job.files):
+        if job.meta.get(INGEST_ONLY):
+            plan = [STEP_INGEST, STEP_OVERVIEW]
+        elif any(file.kind == KIND_MEDIA for file in job.files):
             plan.insert(0, STEP_TRANSCRIBE)
         failed = False
         for step in plan:

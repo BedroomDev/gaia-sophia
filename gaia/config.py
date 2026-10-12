@@ -181,6 +181,27 @@ class Settings(BaseSettings):
     #: Characters of "what you have read tonight" added to each turn.
     web_research_context_chars: int = 2400
 
+    # descript (Lucian's drive flows into her memory: gaia.descript)
+    #: Personal API token from Descript Settings → API Tokens
+    #: (the whole `dx_bearer_…:dx_secret_…`); empty = off.
+    descript_api_key: str = ""
+    descript_api_base: str = "https://descriptapi.com/v1"
+    #: Drive folders to watch, `;`-separated; subfolders are included.
+    descript_folders: str = "07 Full events;08 Interviews;09 Highlights"
+    #: `folder path=Event name;…` — projects below that path belong to that event
+    #: (longest prefix wins).
+    descript_event_map: str = "08 Interviews=Interviews;09 Highlights=Highlights"
+    #: Minutes between two looks at the drive; 0 = only on "Sync now".
+    descript_poll_minutes: float = 5.0
+    #: Transcripts with fewer words (music clips, empty files) are skipped.
+    descript_min_words: int = 20
+    #: Compositions handed to the pipeline per sync round.
+    descript_max_per_sync: int = 20
+    #: Shingle containment at or above which a transcript counts as a duplicate
+    #: of an existing session.
+    descript_duplicate_threshold: float = 0.8
+    descript_timeout_s: float = 90.0
+
     # search
     search_hybrid: bool = True
     search_min_similarity: float = 0.15

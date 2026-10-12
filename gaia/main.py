@@ -101,6 +101,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.heartbeat = runtime.heartbeat
     app.state.web_voice = runtime.web_voice
     app.state.pipeline = runtime.pipeline
+    app.state.descript = runtime.descript
 
     app.include_router(health_api.router)
     app.include_router(tools_api.router)
